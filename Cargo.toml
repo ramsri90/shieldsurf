@@ -1,0 +1,12 @@
+[workspace]
+members = [
+    "crates/adblock_webext",
+    "crates/shieldsurf",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

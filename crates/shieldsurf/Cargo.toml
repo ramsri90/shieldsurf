@@ -1,0 +1,19 @@
+[package]
+name = "shieldsurf"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-low-memory Rust web browser with Brave-powered adblocking"
+
+[dependencies]
+adblock = { version = "0.14.0", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "content-blocking", "css-validation"] }
+gdk = "0.19"
+gio = "0.22"
+glib = "0.22"
+gtk = "0.19"
+javascriptcore = { package = "javascriptcore-rs", version = "2" }
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+soup = { package = "soup3", version = "0.9" }
+url = "2.5"
+webkit2gtk = { version = "3.1.0", features = ["v2_40"] }

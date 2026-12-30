@@ -1,0 +1,16 @@
+[package]
+name = "adblock_webext"
+version = "0.1.0"
+edition = "2021"
+description = "WebKit2GTK 4.1 WebExtension for ShieldSurf zero-duplication Brave adblocking"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+glib-sys = "0.22"
+gobject-sys = "0.22"
+libc = "0.2"
+
+[build-dependencies]
+pkg-config = "0.3"

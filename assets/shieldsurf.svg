@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="shield-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ff6b3d"/>
+      <stop offset="100%" stop-color="#e03a1e"/>
+    </linearGradient>
+    <linearGradient id="facet-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer dark rounded badge -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="#202124"/>
+  <!-- Geometric shield -->
+  <path d="M64 20 L100 34 V63 C100 84.5 84.6 101.6 64 109 C43.4 101.6 28 84.5 28 63 V34 Z" fill="url(#shield-grad)"/>
+  <!-- Right subtle facet for crisp depth -->
+  <path d="M64 20 L100 34 V63 C100 84.5 84.6 101.6 64 109 Z" fill="url(#facet-grad)"/>
+  <!-- Minimalist stylized 'S' wave mark -->
+  <path d="M77 48 C71 43 56 43 52 50 C48 56.5 55 60.5 64 63 C73 65.5 80 69.5 76 76.5 C72 83.5 56 84 49 78"
+        fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
