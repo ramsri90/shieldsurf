@@ -6,6 +6,7 @@ description = "Ultra-low-memory Rust web browser with Brave-powered adblocking"
 
 [dependencies]
 adblock = { version = "0.14.0", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "content-blocking", "css-validation"] }
+psl = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 url = "2.5"

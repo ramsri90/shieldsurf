@@ -213,18 +213,24 @@ fn handle_client(stream: UnixStream, state: Arc<RwLock<SharedShieldState>>) {
     }
 }
 
-fn is_third_party_host(req_url: &str, page_host: Option<&str>) -> bool {
+fn registrable_domain(host: &str) -> String {
+    let lower = host.trim().to_ascii_lowercase();
+    if let Some(dom) = psl::domain(lower.as_bytes()) {
+        if let Ok(s) = std::str::from_utf8(dom.as_bytes()) {
+            return s.to_string();
+        }
+    }
+    lower
+}
+
+pub fn is_third_party_host(req_url: &str, page_host: Option<&str>) -> bool {
     let Some(ph) = page_host else {
         return false;
     };
     let Some(rh) = extract_host(req_url) else {
         return false;
     };
-    if rh == ph {
-        return false;
-    }
-    // Check same eTLD+1 suffix heuristic for subdomains
-    !rh.ends_with(&format!(".{ph}")) && !ph.ends_with(&format!(".{rh}"))
+    registrable_domain(&rh) != registrable_domain(ph)
 }
 
 pub fn evaluate_request(
@@ -233,6 +239,17 @@ pub fn evaluate_request(
     res_type: &str,
     source_uri: &str,
     request_uri: &str,
+) -> RequestDecision {
+    evaluate_request_with_method(state, page_id, res_type, source_uri, request_uri, "get")
+}
+
+pub fn evaluate_request_with_method(
+    state: &Arc<RwLock<SharedShieldState>>,
+    page_id: u64,
+    res_type: &str,
+    source_uri: &str,
+    request_uri: &str,
+    method: &str,
 ) -> RequestDecision {
     if request_uri.is_empty() {
         return RequestDecision::Allow {
@@ -264,7 +281,9 @@ pub fn evaluate_request(
     let mut rewritten: Option<String> = None;
 
     if shields_on {
-        let outcome = guard.engine.check_network(request_uri, source_uri, res_type);
+        let outcome = guard
+            .engine
+            .check_network(request_uri, source_uri, res_type, method);
         if outcome.matched {
             guard.record_blocked(page_id, request_uri, res_type, outcome.filter);
             if let Some(redirect_uri) = outcome.redirect {
@@ -388,5 +407,21 @@ mod tests {
             &state,
         );
         assert_eq!(strip_resp, "R\thttps://news.example.org/post?id=1\n");
+    }
+
+    #[test]
+    fn test_psl_third_party_detection() {
+        assert!(!is_third_party_host(
+            "https://cdn.example.co.uk/app.js",
+            Some("www.example.co.uk")
+        ));
+        assert!(is_third_party_host(
+            "https://b.blogspot.com/tracker.js",
+            Some("a.blogspot.com")
+        ));
+        assert!(is_third_party_host(
+            "https://evil.example.co.uk/ad.js",
+            Some("other.co.uk")
+        ));
     }
 }

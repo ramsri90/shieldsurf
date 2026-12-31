@@ -8,6 +8,8 @@ pub struct ExtensionEntry {
     pub id: String,
     pub name: String,
     pub file_name: String,
+    #[serde(default)]
+    pub css_file_name: Option<String>,
     pub kind: String, // "js" or "css"
     pub enabled: bool,
     pub description: String,
@@ -27,6 +29,7 @@ pub fn default_extensions() -> Vec<ExtensionEntry> {
             id: "builtin_dark_reader".to_string(),
             name: "Auto Dark Pages".to_string(),
             file_name: "".to_string(),
+            css_file_name: None,
             kind: "css".to_string(),
             enabled: false,
             description: "Applies a subtle dark filter to bright websites.".to_string(),
@@ -35,6 +38,7 @@ pub fn default_extensions() -> Vec<ExtensionEntry> {
             id: "builtin_yt_clean".to_string(),
             name: "YouTube Distraction-Free".to_string(),
             file_name: "".to_string(),
+            css_file_name: None,
             kind: "css".to_string(),
             enabled: false,
             description: "Hides YouTube home feed recommendations & Shorts shelves.".to_string(),
@@ -117,6 +121,7 @@ pub fn install_extension_from_file(src: &std::path::Path) -> Result<ExtensionEnt
         id,
         name,
         file_name,
+        css_file_name: None,
         kind,
         enabled: true,
         description: "Installed user extension".to_string(),
@@ -258,22 +263,31 @@ fn install_unpacked_extension_dir_into(
     let id = format!("chrome_{safe_id}");
     fs::create_dir_all(dest_dir).map_err(|e| format!("Failed to create extensions dir: {e}"))?;
 
-    let (file_name, kind) = if !js_bundle.is_empty() {
+    let (file_name, css_file_name, kind) = if !js_bundle.is_empty() {
         let fname = format!("{id}.js");
         fs::write(dest_dir.join(&fname), js_bundle)
             .map_err(|e| format!("Failed to write bundled JS: {e}"))?;
-        (fname, "js".to_string())
+        let css_opt = if !css_bundle.is_empty() {
+            let cname = format!("{id}.css");
+            fs::write(dest_dir.join(&cname), css_bundle)
+                .map_err(|e| format!("Failed to write bundled CSS: {e}"))?;
+            Some(cname)
+        } else {
+            None
+        };
+        (fname, css_opt, "js".to_string())
     } else {
         let fname = format!("{id}.css");
         fs::write(dest_dir.join(&fname), css_bundle)
             .map_err(|e| format!("Failed to write bundled CSS: {e}"))?;
-        (fname, "css".to_string())
+        (fname, None, "css".to_string())
     };
 
     Ok(ExtensionEntry {
         id,
         name,
         file_name,
+        css_file_name,
         kind,
         enabled: true,
         description,
@@ -355,6 +369,34 @@ mod tests {
         assert_eq!(entry.kind, "js");
         let bundled = fs::read_to_string(dest_dir.join(&entry.file_name)).unwrap();
         assert!(bundled.contains("console.log('ok');"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_install_unpacked_extension_keeps_both_js_and_css() {
+        let root = temp_test_dir("both_js_css");
+        let ext_dir = root.join("ext");
+        let dest_dir = root.join("dest");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(ext_dir.join("content.js"), "console.log('js');").unwrap();
+        fs::write(ext_dir.join("style.css"), "body { color: red; }").unwrap();
+        fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"name":"BothExt","content_scripts":[{"js":["content.js"],"css":["style.css"]}]}"#,
+        )
+        .unwrap();
+
+        let entry = install_unpacked_extension_dir_into(&ext_dir, &dest_dir)
+            .expect("valid JS+CSS extension should succeed");
+        assert_eq!(entry.kind, "js");
+        let css_name = entry.css_file_name.expect("css_file_name must be preserved");
+        assert!(fs::read_to_string(dest_dir.join(&entry.file_name))
+            .unwrap()
+            .contains("console.log('js');"));
+        assert!(fs::read_to_string(dest_dir.join(&css_name))
+            .unwrap()
+            .contains("color: red"));
 
         let _ = fs::remove_dir_all(&root);
     }

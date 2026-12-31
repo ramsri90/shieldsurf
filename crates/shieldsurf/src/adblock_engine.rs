@@ -96,8 +96,14 @@ impl ShieldEngine {
         url: &str,
         source_url: &str,
         request_type: &str,
+        method: &str,
     ) -> NetworkCheckOutcome {
-        let Ok(req) = Request::new(url, source_url, request_type, "get") else {
+        let m = if method.trim().is_empty() {
+            "get"
+        } else {
+            method
+        };
+        let Ok(req) = Request::new(url, source_url, request_type, m) else {
             return NetworkCheckOutcome {
                 matched: false,
                 redirect: None,
@@ -173,25 +179,51 @@ pub fn count_active_lines(text: &str) -> usize {
 fn estimate_rule_count(config: &BrowserConfig) -> usize {
     let mut count = count_active_lines(BUNDLED_BASELINE_RULES);
     for list in &config.filter_lists {
-        if list.enabled {
-            count += list.rule_count;
+        if !list.enabled {
+            continue;
         }
+        let list_file = list_file_path(&list.id);
+        if let Ok(content) = fs::read_to_string(&list_file) {
+            if !content.is_empty() {
+                count += count_active_lines(&content);
+                continue;
+            }
+        }
+        count += list.rule_count;
     }
-    count += config.custom_rules.len();
+    if !config.custom_rules.is_empty() {
+        let joined = config.custom_rules.join("\n");
+        count += count_active_lines(&joined);
+    }
     count
 }
 
 pub fn compute_config_fingerprint(config: &BrowserConfig) -> u64 {
+    compute_config_fingerprint_with_dir(config, &BrowserConfig::lists_dir())
+}
+
+fn compute_config_fingerprint_with_dir(config: &BrowserConfig, lists_dir: &std::path::Path) -> u64 {
     let mut hasher = DefaultHasher::new();
-    BUNDLED_BASELINE_RULES.len().hash(&mut hasher);
+    BUNDLED_BASELINE_RULES.hash(&mut hasher);
     config.custom_rules.hash(&mut hasher);
     for list in &config.filter_lists {
         list.id.hash(&mut hasher);
         list.enabled.hash(&mut hasher);
         list.last_updated.hash(&mut hasher);
-        let p = list_file_path(&list.id);
-        if let Ok(meta) = fs::metadata(&p) {
-            meta.len().hash(&mut hasher);
+        let safe_id: String = list
+            .id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let p = lists_dir.join(format!("{safe_id}.txt"));
+        if let Ok(bytes) = fs::read(&p) {
+            bytes.hash(&mut hasher);
         }
     }
     hasher.finish()
@@ -289,6 +321,7 @@ mod tests {
             "https://www.google-analytics.com/analytics.js",
             "https://example.com/",
             "script",
+            "get",
         );
         assert!(ga.matched, "Expected Google Analytics to be blocked");
         assert!(
@@ -303,6 +336,7 @@ mod tests {
             "https://example.com/assets/app.js",
             "https://example.com/",
             "script",
+            "get",
         );
         assert!(!clean.matched, "Expected first-party app.js to be allowed");
     }
@@ -319,5 +353,42 @@ mod tests {
         assert!(cosmetic.css.contains(".adsbygoogle"));
         assert!(cosmetic.css.contains("overflow: auto !important"));
         assert!(cosmetic.script.contains("has-text"));
+    }
+
+    #[test]
+    fn test_fingerprint_hashes_file_contents_not_length() {
+        let dir = std::env::temp_dir().join(format!("shieldsurf_fp_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let mut cfg = BrowserConfig::default();
+        for l in &mut cfg.filter_lists {
+            l.enabled = false;
+        }
+        if let Some(first) = cfg.filter_lists.first_mut() {
+            first.enabled = true;
+            let p = dir.join(format!("{}.txt", first.id));
+            fs::write(&p, "||ads-aaaa.com^\n").unwrap();
+            let fp1 = compute_config_fingerprint_with_dir(&cfg, &dir);
+            // Same byte length, different content!
+            fs::write(&p, "||ads-bbbb.com^\n").unwrap();
+            let fp2 = compute_config_fingerprint_with_dir(&cfg, &dir);
+            assert_ne!(fp1, fp2, "fingerprint must change when list file content changes even at identical length");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_estimate_rule_count_matches_build_fresh_for_custom_rules() {
+        let mut cfg = BrowserConfig::default();
+        for l in &mut cfg.filter_lists {
+            l.enabled = false;
+        }
+        cfg.custom_rules = vec![
+            "! comment".to_string(),
+            "".to_string(),
+            "||tracker.example^".to_string(),
+            "example.com##.ad".to_string(),
+        ];
+        let built = ShieldEngine::build_fresh(&cfg, 1);
+        assert_eq!(estimate_rule_count(&cfg), built.active_rules_count);
     }
 }
