@@ -1,14 +1,14 @@
 # ShieldSurf Windows Port — Progress Log
 
 - **Branch:** `windows-port` (baseline `91084a3` — "Add per-tab search engine selection and update private tab shortcut")
-- **Phase status:** **Phase 2 (Adblock) complete and verified** — awaiting user approval before Phase 3.
+- **Phase status:** **Phase 3 (Search & Private Mode) complete and verified** — awaiting user approval before Phase 4.
 - **Subagent definitions:** `.agents/agents/{auditor,core-engineer,webview-engineer,qa-reviewer}.md`
 
 ## Phase Checklist
 - [x] **Phase 0 — Audit:** Repo read-only audit, feature inventory, portability map, architecture recommendation, risk register.
 - [x] **Phase 1 — Foundation:** Target-gated `Cargo.toml`s & `adblock_webext`; shared interfaces (`app_core.rs`, `ipc::evaluate_request`); Windows backends (`config.rs`, `adblock_engine.rs`, `memory.rs` `Private WS`, `passwords.rs` DPAPI, `extensions.rs` path traversal fix + tests, `ubo_resources.rs` JS bridge); Win32 + WebView2 foundation (`win/mod.rs`, `runtime.rs`, `webview.rs`, `window.rs`), `WindowManager` multi-window private mode, `Ctrl+Tab` / `Ctrl+Shift+Tab`, panic hook (`%LOCALAPPDATA%\shieldsurf\crash.log`), `target="_blank"` & private cleanup verified.
 - [x] **Phase 2 — Adblock:** Linux private-tab password prompt fix (`a37dc4d`); 5 shared-code bugfixes (`eb3b18c`: content-hash fingerprint, PSL 3p detection, real HTTP method, `estimate_rule_count` parity, JS+CSS unpacked extensions); single shared `adblock::Engine` across normal & private windows; `WebResourceRequested` network blocking + `$redirect` `data:` `IStream` responses + `Sec-GPC`/`DNT`; `AddScriptToExecuteOnDocumentCreated` + `ExecuteScript` cosmetic/procedural/scriptlets; Element Picker + validated `WebMessageReceived`; Shields & Filter Lists/Custom Rules/`.txt` import dialogs; failed download cache preservation; `--smoke-test` verified `blocked=6` on local test page.
-- [ ] **Phase 3 — Search & Private Mode:** Brave/DuckDuckGo toolbar popover + Filter Lists & Settings dropdowns, `shield://home` search parity, remaining shortcuts (`Ctrl+F`, `Ctrl++`/`-`/`0`, `F12`).
+- [x] **Phase 3 — Search & Private Mode:** Toolbar Search Engine selector (`Brave` / `DDG`, per normal/private window) with native Win32 radio dialog (normal + private × `Brave Search`/`DuckDuckGo` only) persisting to `config.json`; Settings/Filter Lists dropdown menu (`New Tab`, `New Private Window` `Ctrl+Shift+N`, `Search Engine...`, `Shields for This Site...`, `Filter Lists & Custom Rules...`, Find/Zoom/DevTools); Search Engine section inside the Filter Lists dialog; live re-render of open `shield://home` and cross-window toolbar sync on engine change; `shield://home` + omnibox search routing parity for normal and private tabs; shortcuts `Ctrl+F` (WebView2 native `ICoreWebView2Find`), `Ctrl++`/`Ctrl+-`/`Ctrl+0` (zoom `0.4..3.0`, step `0.1`), `F12` (DevTools).
 - [ ] **Phase 4 — Remaining Features:** Sleeping tabs, memory governor & live `Private WS` RAM monitor, DPAPI Password Manager UI, Bookmarks & History UI, Extensions UI, Downloads (`%USERPROFILE%\Downloads`), Find, Zoom, DevTools.
 - [ ] **Phase 5 — Release:** Full test suite, `.github/workflows` (`windows-latest` + Linux), packaging (`.ico`, manifest, version resource), README Windows instructions, final parity report.
 
@@ -23,6 +23,15 @@
   - `VERIFY_P2_WEBSOCKET server_received_handshake=true blocked_by_engine=false` — WebSocket limitation documented below.
 - Restart run (same data dir, `SHIELDSURF_VERIFY_PHASE2=2`, `--smoke-test`, exit code 0): `VERIFY_P2_RESTART rules_on_restart=3807 pick_disp="none" custom_disp="none" priv_disp="block"` — downloaded rules, normal picker rule, and custom rule survive restart; private picker rule does not leak.
 - Fixes made during verification: private element-picker non-persistence (`win/webview.rs`); `ubo_resources.rs` MutationObserver guarded for early document state; `config.rs` `SHIELDSURF_DATA_DIR` override for isolated verification; `ureq` TLS backend enabled.
+
+## Phase 3 Verification Evidence (Windows WebView2)
+- `cargo test -p shieldsurf`: **32 passed, 0 failed** (added `win::webview::tests::test_phase3_shortcuts`); `cargo build --release -p shieldsurf --offline` succeeds.
+- Isolated run (`SHIELDSURF_DATA_DIR` temp dir, `SHIELDSURF_VERIFY_PHASE3=1`, `--smoke-test`, exit code 0):
+  - `VERIFY_P3_ENGINES ddg_omnibox=https://duckduckgo.com/?q=rust+browser+adblock brave_omnibox=https://search.brave.com/search?q=rust+browser+adblock` — normal-tab omnibox uses `DuckDuckGo`, private-tab omnibox uses `Brave Search`; defaults are `Brave Search` for both and the toolbar Search button + Settings/Menu button exist.
+  - `VERIFY_P3_SELECTION normal_btn=Brave normal_action=https://search.brave.com/search priv_btn=DDG priv_action=https://duckduckgo.com/` — switching normal/private engines persists to `config.json`, syncs labels across open normal and private windows, and re-renders `shield://home` for each mode.
+  - `VERIFY_P3_ZOOM_FIND zoom_in=1.10 zoom_out=1.00 zoom_reset=1.00 find_ok=true` — zoom in/out/reset limits and native WebView2 Find start/stop succeed.
+- Restart run (same data dir, `SHIELDSURF_VERIFY_PHASE3=2`, `--smoke-test`, exit code 0): `VERIFY_P3_RESTART normal_btn=Brave normal_action=https://search.brave.com/search priv_btn=DDG priv_action=https://duckduckgo.com/` — both per-mode engine selections survive restart and drive the toolbar, `shield://home`, and omnibox.
+- Fixes made during verification: re-render open `shield://home` page on engine change; ASCII-safe toolbar labels (`Brave`/`DDG`) instead of Unicode glyphs that fail under non-UTF-8 Windows console encoding.
 
 ## Phase 2 Notes: WebView2 Interception Limits
 On Windows, `WebResourceRequested` (`COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL`) handles standard HTTP/HTTPS document, script, stylesheet, image, font, XHR/fetch, and media requests. Requests that `WebResourceRequested` (and CDP `Fetch` without full browser-level target attachment) cannot intercept or block:

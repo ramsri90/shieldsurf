@@ -24,23 +24,28 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, RegisterClassExW,
-    SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK,
-    BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, HMENU, IDC_ARROW,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PostMessageW,
+    RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+    TranslateMessage, BM_GETCHECK,
+    BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW,
+    CW_USEDEFAULT, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA,
+    HMENU, IDC_ARROW,
     LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, MSG, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
     WNDCLASSEXW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WS_GROUP, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::adblock_engine::download_filter_list;
 use crate::app_core::rebuild_and_persist_engine;
+use crate::config::SearchEngine;
 use crate::ipc::SharedShieldState;
 use crate::win::runtime::wide_null;
+use crate::win::webview::WM_APP_SEARCH_ENGINE_CHANGED;
 
 const SHIELD_DLG_CLASS: &str = "ShieldSurfShieldDialog";
 const LISTS_DLG_CLASS: &str = "ShieldSurfListsDialog";
+const SEARCH_DLG_CLASS: &str = "ShieldSurfSearchEngineDialog";
 
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
@@ -227,6 +232,274 @@ fn run_modal_loop(parent: HWND, dlg: HWND) {
     unsafe {
         let _ = EnableWindow(parent, true);
         let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(parent);
+    }
+}
+
+fn search_engine_summary(
+    shared_state: &Arc<RwLock<SharedShieldState>>,
+) -> (SearchEngine, SearchEngine, String) {
+    let (normal, private) = shared_state
+        .read()
+        .map(|g| (g.config.search_engine, g.config.private_search_engine))
+        .unwrap_or_default();
+    let summary = format!(
+        "Normal tabs: {}  |  Private tabs: {}",
+        normal.label(),
+        private.label()
+    );
+    (normal, private, summary)
+}
+
+fn save_search_engine(
+    parent: HWND,
+    shared_state: &Arc<RwLock<SharedShieldState>>,
+    normal: SearchEngine,
+    private: SearchEngine,
+) -> String {
+    if let Ok(mut w) = shared_state.write() {
+        w.config.search_engine = normal;
+        w.config.private_search_engine = private;
+        let _ = w.config.save();
+    }
+    unsafe {
+        let _ = PostMessageW(Some(parent), WM_APP_SEARCH_ENGINE_CHANGED, WPARAM(0), LPARAM(0));
+    }
+    format!(
+        "Normal tabs: {}  |  Private tabs: {}",
+        normal.label(),
+        private.label()
+    )
+}
+
+// ============================================================================
+// Search Engine Dialog (Normal / Private Tabs)
+// ============================================================================
+
+const ID_SEARCH_NORMAL_BRAVE: u16 = 401;
+const ID_SEARCH_NORMAL_DDG: u16 = 402;
+const ID_SEARCH_PRIV_BRAVE: u16 = 403;
+const ID_SEARCH_PRIV_DDG: u16 = 404;
+const ID_SEARCH_STATUS: u16 = 405;
+const ID_SEARCH_CLOSE: u16 = 406;
+
+struct SearchDlgState {
+    hwnd: HWND,
+    parent: HWND,
+    shared_state: Arc<RwLock<SharedShieldState>>,
+    normal_brave: HWND,
+    normal_ddg: HWND,
+    priv_brave: HWND,
+    priv_ddg: HWND,
+    status_label: HWND,
+    bg_brush: HBRUSH,
+    font: HFONT,
+    bold_font: HFONT,
+}
+
+impl Drop for SearchDlgState {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.bg_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ::from(self.bg_brush));
+            }
+            if !self.font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ::from(self.font));
+            }
+            if !self.bold_font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ::from(self.bold_font));
+            }
+        }
+    }
+}
+
+/// Opens the Search Engine popover/dialog with only Brave Search and DuckDuckGo.
+pub fn show_search_engine_dialog(
+    parent: HWND,
+    shared_state: Arc<RwLock<SharedShieldState>>,
+) {
+    let bg_brush = unsafe { CreateSolidBrush(DLG_BG) };
+    let Ok(hinstance) = register_dlg_class(SEARCH_DLG_CLASS, search_dlg_proc, bg_brush) else {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ::from(bg_brush));
+        }
+        return;
+    };
+
+    let dpi = unsafe { GetDpiForWindow(parent) }.max(96);
+    let w = scale(400, dpi);
+    let h = scale(310, dpi);
+    let cls_w = wide_null(SEARCH_DLG_CLASS);
+    let title_w = wide_null("Search Engine — ShieldSurf");
+    let dlg = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR::from_raw(cls_w.as_ptr()),
+            PCWSTR::from_raw(title_w.as_ptr()),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            w,
+            h,
+            Some(parent),
+            None,
+            Some(hinstance),
+            None,
+        )
+    }
+    .unwrap_or_default();
+    if dlg.0.is_null() {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ::from(bg_brush));
+        }
+        return;
+    }
+    enable_dark_title(dlg);
+
+    let font = make_font(dpi, 10, false);
+    let bold_font = make_font(dpi, 10, true);
+    let pad = scale(16, dpi);
+    let cw = w - pad * 2 - scale(16, dpi);
+    let mut y = pad;
+
+    create_child(
+        hinstance, dlg, "STATIC", "Normal Tab Search Engine",
+        WINDOW_STYLE(0), WINDOW_EX_STYLE(0),
+        pad, y, cw, scale(20, dpi), 0, bold_font,
+    );
+    y += scale(24, dpi);
+
+    let row_h = scale(24, dpi);
+    let normal_brave = create_child(
+        hinstance, dlg, "BUTTON", "Brave Search",
+        WINDOW_STYLE((BS_AUTORADIOBUTTON as u32) | WS_GROUP.0) | WS_TABSTOP,
+        WINDOW_EX_STYLE(0),
+        pad + scale(8, dpi), y, cw - scale(8, dpi), row_h, ID_SEARCH_NORMAL_BRAVE, font,
+    );
+    y += row_h;
+    let normal_ddg = create_child(
+        hinstance, dlg, "BUTTON", "DuckDuckGo",
+        WINDOW_STYLE(BS_AUTORADIOBUTTON as u32) | WS_TABSTOP,
+        WINDOW_EX_STYLE(0),
+        pad + scale(8, dpi), y, cw - scale(8, dpi), row_h, ID_SEARCH_NORMAL_DDG, font,
+    );
+    y += row_h + scale(14, dpi);
+
+    create_child(
+        hinstance, dlg, "STATIC", "Private Tab Search Engine",
+        WINDOW_STYLE(0), WINDOW_EX_STYLE(0),
+        pad, y, cw, scale(20, dpi), 0, bold_font,
+    );
+    y += scale(24, dpi);
+
+    let priv_brave = create_child(
+        hinstance, dlg, "BUTTON", "Brave Search",
+        WINDOW_STYLE((BS_AUTORADIOBUTTON as u32) | WS_GROUP.0) | WS_TABSTOP,
+        WINDOW_EX_STYLE(0),
+        pad + scale(8, dpi), y, cw - scale(8, dpi), row_h, ID_SEARCH_PRIV_BRAVE, font,
+    );
+    y += row_h;
+    let priv_ddg = create_child(
+        hinstance, dlg, "BUTTON", "DuckDuckGo",
+        WINDOW_STYLE(BS_AUTORADIOBUTTON as u32) | WS_TABSTOP,
+        WINDOW_EX_STYLE(0),
+        pad + scale(8, dpi), y, cw - scale(8, dpi), row_h, ID_SEARCH_PRIV_DDG, font,
+    );
+    y += row_h + scale(14, dpi);
+
+    let (normal, private, summary) = search_engine_summary(&shared_state);
+    set_checked(normal_brave, normal == SearchEngine::BraveSearch);
+    set_checked(normal_ddg, normal == SearchEngine::DuckDuckGo);
+    set_checked(priv_brave, private == SearchEngine::BraveSearch);
+    set_checked(priv_ddg, private == SearchEngine::DuckDuckGo);
+
+    let status_label = create_child(
+        hinstance, dlg, "STATIC", &summary,
+        WINDOW_STYLE(0), WINDOW_EX_STYLE(0),
+        pad, y, cw, scale(20, dpi), ID_SEARCH_STATUS, font,
+    );
+    y += scale(30, dpi);
+
+    create_child(
+        hinstance, dlg, "BUTTON", "Close",
+        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
+        WINDOW_EX_STYLE(0),
+        w - pad - scale(90, dpi) - scale(8, dpi), y, scale(90, dpi), scale(28, dpi),
+        ID_SEARCH_CLOSE, bold_font,
+    );
+
+    let state = Rc::new(SearchDlgState {
+        hwnd: dlg,
+        parent,
+        shared_state,
+        normal_brave,
+        normal_ddg,
+        priv_brave,
+        priv_ddg,
+        status_label,
+        bg_brush,
+        font,
+        bold_font,
+    });
+    let raw = Rc::into_raw(Rc::clone(&state)) as isize;
+    unsafe { SetWindowLongPtrW(dlg, GWLP_USERDATA, raw) };
+
+    run_modal_loop(parent, dlg);
+}
+
+unsafe extern "system" fn search_dlg_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if ptr == 0 {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &*(ptr as *const SearchDlgState);
+    match msg {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            SetTextColor(hdc, DLG_TEXT);
+            SetBkColor(hdc, DLG_BG);
+            LRESULT(st.bg_brush.0 as isize)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u16;
+            let (normal_sel, private_sel) = match id {
+                ID_SEARCH_NORMAL_BRAVE => (Some(SearchEngine::BraveSearch), None),
+                ID_SEARCH_NORMAL_DDG => (Some(SearchEngine::DuckDuckGo), None),
+                ID_SEARCH_PRIV_BRAVE => (None, Some(SearchEngine::BraveSearch)),
+                ID_SEARCH_PRIV_DDG => (None, Some(SearchEngine::DuckDuckGo)),
+                ID_SEARCH_CLOSE => {
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+                _ => return LRESULT(0),
+            };
+            let (cur_normal, cur_private) = {
+                let g = st.shared_state.read().unwrap();
+                (g.config.search_engine, g.config.private_search_engine)
+            };
+            let text = save_search_engine(
+                st.parent,
+                &st.shared_state,
+                normal_sel.unwrap_or(cur_normal),
+                private_sel.unwrap_or(cur_private),
+            );
+            set_text(st.status_label, &text);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Rc::from_raw(ptr as *const SearchDlgState));
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -625,13 +898,22 @@ const ID_LISTS_CUSTOM: u16 = 304;
 const ID_LISTS_IMPORT: u16 = 305;
 const ID_LISTS_APPLY: u16 = 306;
 const ID_LISTS_CLOSE: u16 = 307;
+const ID_LISTS_NORMAL_BRAVE: u16 = 308;
+const ID_LISTS_NORMAL_DDG: u16 = 309;
+const ID_LISTS_PRIV_BRAVE: u16 = 310;
+const ID_LISTS_PRIV_DDG: u16 = 311;
 
 struct ListsDlgState {
     hwnd: HWND,
+    parent: HWND,
     shared_state: Arc<RwLock<SharedShieldState>>,
     listbox: HWND,
     custom_edit: HWND,
     status_label: HWND,
+    normal_brave: HWND,
+    normal_ddg: HWND,
+    priv_brave: HWND,
+    priv_ddg: HWND,
     bg_brush: HBRUSH,
     input_brush: HBRUSH,
     font: HFONT,
@@ -700,9 +982,9 @@ pub fn show_filter_lists_dialog(parent: HWND, shared_state: Arc<RwLock<SharedShi
 
     let dpi = unsafe { GetDpiForWindow(parent) }.max(96);
     let w = scale(580, dpi);
-    let h = scale(560, dpi);
+    let h = scale(690, dpi);
     let cls_w = wide_null(LISTS_DLG_CLASS);
-    let title_w = wide_null("Filter Lists & Custom Rules — ShieldSurf");
+    let title_w = wide_null("Filter Lists, Search Engine & Custom Rules — ShieldSurf");
     let dlg = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -730,6 +1012,49 @@ pub fn show_filter_lists_dialog(parent: HWND, shared_state: Arc<RwLock<SharedShi
     let pad = scale(14, dpi);
     let cw = w - pad * 2 - scale(16, dpi);
     let mut y = pad;
+
+    // Personal search engine selection (normal + private tabs), matching the Linux baseline.
+    create_child(
+        hinstance, dlg, "STATIC", "Search Engine (Normal / Private Tabs)",
+        WINDOW_STYLE(0), WINDOW_EX_STYLE(0),
+        pad, y, cw, scale(20, dpi), 0, bold_font,
+    );
+    y += scale(24, dpi);
+
+    let radio_w = (cw - scale(12, dpi)) / 2;
+    let radio_h = scale(22, dpi);
+    let normal_brave = create_child(
+        hinstance, dlg, "BUTTON", "Normal: Brave Search",
+        WINDOW_STYLE((BS_AUTORADIOBUTTON as u32) | WS_GROUP.0) | WS_TABSTOP,
+        WINDOW_EX_STYLE(0),
+        pad, y, radio_w, radio_h, ID_LISTS_NORMAL_BRAVE, font,
+    );
+    let priv_brave = create_child(
+        hinstance, dlg, "BUTTON", "Private: Brave Search",
+        WINDOW_STYLE((BS_AUTORADIOBUTTON as u32) | WS_GROUP.0) | WS_TABSTOP,
+        WINDOW_EX_STYLE(0),
+        pad + radio_w + scale(12, dpi), y, radio_w, radio_h, ID_LISTS_PRIV_BRAVE, font,
+    );
+    y += radio_h;
+    let normal_ddg = create_child(
+        hinstance, dlg, "BUTTON", "Normal: DuckDuckGo",
+        WINDOW_STYLE(BS_AUTORADIOBUTTON as u32) | WS_TABSTOP,
+        WINDOW_EX_STYLE(0),
+        pad, y, radio_w, radio_h, ID_LISTS_NORMAL_DDG, font,
+    );
+    let priv_ddg = create_child(
+        hinstance, dlg, "BUTTON", "Private: DuckDuckGo",
+        WINDOW_STYLE(BS_AUTORADIOBUTTON as u32) | WS_TABSTOP,
+        WINDOW_EX_STYLE(0),
+        pad + radio_w + scale(12, dpi), y, radio_w, radio_h, ID_LISTS_PRIV_DDG, font,
+    );
+    y += radio_h + scale(12, dpi);
+
+    let (eng_normal, eng_private, _) = search_engine_summary(&shared_state);
+    set_checked(normal_brave, eng_normal == SearchEngine::BraveSearch);
+    set_checked(normal_ddg, eng_normal == SearchEngine::DuckDuckGo);
+    set_checked(priv_brave, eng_private == SearchEngine::BraveSearch);
+    set_checked(priv_ddg, eng_private == SearchEngine::DuckDuckGo);
 
     let status_label = create_child(
         hinstance, dlg, "STATIC", "Active engine rules: ...",
@@ -800,10 +1125,15 @@ pub fn show_filter_lists_dialog(parent: HWND, shared_state: Arc<RwLock<SharedShi
 
     let state = Rc::new(ListsDlgState {
         hwnd: dlg,
+        parent,
         shared_state,
         listbox,
         custom_edit,
         status_label,
+        normal_brave,
+        normal_ddg,
+        priv_brave,
+        priv_ddg,
         bg_brush,
         input_brush,
         font,
@@ -955,6 +1285,23 @@ unsafe extern "system" fn lists_dlg_proc(
                     }
                     st.changed.set(true);
                     st.refresh_list_box();
+                }
+                ID_LISTS_NORMAL_BRAVE | ID_LISTS_NORMAL_DDG | ID_LISTS_PRIV_BRAVE | ID_LISTS_PRIV_DDG => {
+                    let (cur_normal, cur_private) = {
+                        let g = st.shared_state.read().unwrap();
+                        (g.config.search_engine, g.config.private_search_engine)
+                    };
+                    let normal = match id {
+                        ID_LISTS_NORMAL_BRAVE => SearchEngine::BraveSearch,
+                        ID_LISTS_NORMAL_DDG => SearchEngine::DuckDuckGo,
+                        _ => cur_normal,
+                    };
+                    let private = match id {
+                        ID_LISTS_PRIV_BRAVE => SearchEngine::BraveSearch,
+                        ID_LISTS_PRIV_DDG => SearchEngine::DuckDuckGo,
+                        _ => cur_private,
+                    };
+                    let _ = save_search_engine(st.parent, &st.shared_state, normal, private);
                 }
                 ID_LISTS_CLOSE => {
                     let _ = DestroyWindow(hwnd);

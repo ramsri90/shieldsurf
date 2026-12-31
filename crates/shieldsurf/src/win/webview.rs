@@ -5,22 +5,24 @@ use std::sync::{mpsc, Arc, RwLock};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment10,
-    ICoreWebView2WebResourceRequest, COREWEBVIEW2_KEY_EVENT_KIND,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    ICoreWebView2Environment15, ICoreWebView2WebResourceRequest, ICoreWebView2_28,
+    COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler,
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler, DocumentTitleChangedEventHandler,
-    ExecuteScriptCompletedHandler, NavigationCompletedEventHandler,
+    ExecuteScriptCompletedHandler, FindStartCompletedHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::core::{BOOL, Error as WinError, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_F5, VK_L, VK_N, VK_R, VK_SHIFT, VK_T, VK_TAB, VK_W,
+    GetKeyState, VK_0, VK_ADD, VK_CONTROL, VK_F, VK_F12, VK_F5, VK_L, VK_N, VK_NUMPAD0,
+    VK_OEM_MINUS, VK_OEM_PLUS, VK_R, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -35,6 +37,7 @@ use crate::win::runtime::{wait_with_pump_w, wide_null, PumpError};
 pub const WM_APP_SYNC_CHROME: u32 = WM_APP + 1;
 pub const WM_APP_NEW_WINDOW: u32 = WM_APP + 2;
 pub const WM_APP_SHORTCUT: u32 = WM_APP + 3;
+pub const WM_APP_SEARCH_ENGINE_CHANGED: u32 = WM_APP + 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -46,6 +49,11 @@ pub enum ShortcutAction {
     Reload = 5,
     NextTab = 6,
     PrevTab = 7,
+    FindInPage = 8,
+    ZoomIn = 9,
+    ZoomOut = 10,
+    ZoomReset = 11,
+    DevTools = 12,
 }
 
 impl ShortcutAction {
@@ -58,6 +66,11 @@ impl ShortcutAction {
             5 => Some(Self::Reload),
             6 => Some(Self::NextTab),
             7 => Some(Self::PrevTab),
+            8 => Some(Self::FindInPage),
+            9 => Some(Self::ZoomIn),
+            10 => Some(Self::ZoomOut),
+            11 => Some(Self::ZoomReset),
+            12 => Some(Self::DevTools),
             _ => None,
         }
     }
@@ -79,6 +92,16 @@ impl ShortcutAction {
             Some(Self::NextTab)
         } else if ctrl && shift && vk == VK_TAB.0 {
             Some(Self::PrevTab)
+        } else if ctrl && !shift && vk == VK_F.0 {
+            Some(Self::FindInPage)
+        } else if ctrl && !shift && (vk == VK_OEM_PLUS.0 || vk == VK_ADD.0) {
+            Some(Self::ZoomIn)
+        } else if ctrl && !shift && (vk == VK_OEM_MINUS.0 || vk == VK_SUBTRACT.0) {
+            Some(Self::ZoomOut)
+        } else if ctrl && !shift && (vk == VK_0.0 || vk == VK_NUMPAD0.0) {
+            Some(Self::ZoomReset)
+        } else if vk == VK_F12.0 {
+            Some(Self::DevTools)
         } else {
             None
         }
@@ -551,6 +574,67 @@ impl TabWebView {
         }
         .map_err(|e| format!("ExecuteScript call failed: {}", e.message()))?;
         wait_with_pump_w(rx).map_err(|e| format!("ExecuteScript pump failed: {e:?}"))?
+    }
+
+    /// Opens WebView2's native Find UI (highlight all matches, Next/Prev, Escape to close).
+    pub fn start_find(&self, env: &ICoreWebView2Environment) -> Result<(), String> {
+        let wv28 = self
+            .webview
+            .cast::<ICoreWebView2_28>()
+            .map_err(|e| format!("Find requires a newer WebView2 Runtime: {}", e.message()))?;
+        let env15 = env
+            .cast::<ICoreWebView2Environment15>()
+            .map_err(|e| format!("Find options require a newer WebView2 Runtime: {}", e.message()))?;
+        let options = unsafe { env15.CreateFindOptions() }
+            .map_err(|e| format!("CreateFindOptions failed: {}", e.message()))?;
+        unsafe {
+            let _ = options.SetShouldHighlightAllMatches(true);
+            let _ = options.SetSuppressDefaultFindDialog(false);
+        }
+        let find = unsafe { wv28.Find() }
+            .map_err(|e| format!("ICoreWebView2_28::Find failed: {}", e.message()))?;
+        let handler = FindStartCompletedHandler::create(Box::new(move |_err| Ok(())));
+        unsafe { find.Start(&options, &handler) }
+            .map_err(|e| format!("Find::Start failed: {}", e.message()))?;
+        Ok(())
+    }
+
+    pub fn stop_find(&self) -> Result<(), String> {
+        let wv28 = self
+            .webview
+            .cast::<ICoreWebView2_28>()
+            .map_err(|e| format!("Find requires a newer WebView2 Runtime: {}", e.message()))?;
+        let find = unsafe { wv28.Find() }
+            .map_err(|e| format!("ICoreWebView2_28::Find failed: {}", e.message()))?;
+        unsafe { find.Stop() }.map_err(|e| format!("Find::Stop failed: {}", e.message()))
+    }
+
+    /// Applies the same zoom step limits as the Linux baseline ([0.4, 3.0], +/-0.1, reset 1.0).
+    pub fn adjust_zoom(&self, action: ShortcutAction) -> Result<f64, String> {
+        let mut current = 1.0f64;
+        unsafe { self.controller.ZoomFactor(&mut current) }
+            .map_err(|e| format!("ZoomFactor failed: {}", e.message()))?;
+        let next = match action {
+            ShortcutAction::ZoomIn => (current + 0.1).min(3.0),
+            ShortcutAction::ZoomOut => (current - 0.1).max(0.4),
+            ShortcutAction::ZoomReset => 1.0,
+            _ => current,
+        };
+        unsafe { self.controller.SetZoomFactor(next) }
+            .map_err(|e| format!("SetZoomFactor failed: {}", e.message()))?;
+        Ok(next)
+    }
+
+    pub fn zoom_factor(&self) -> Result<f64, String> {
+        let mut current = 1.0f64;
+        unsafe { self.controller.ZoomFactor(&mut current) }
+            .map_err(|e| format!("ZoomFactor failed: {}", e.message()))?;
+        Ok(current)
+    }
+
+    pub fn open_dev_tools(&self) -> Result<(), String> {
+        unsafe { self.webview.OpenDevToolsWindow() }
+            .map_err(|e| format!("OpenDevToolsWindow failed: {}", e.message()))
     }
 
     pub fn url(&self) -> String {
@@ -1144,5 +1228,39 @@ mod tests {
         assert_eq!(ShortcutAction::match_key(VK_TAB.0, true, false), Some(ShortcutAction::NextTab));
         assert_eq!(ShortcutAction::match_key(VK_TAB.0, true, true), Some(ShortcutAction::PrevTab));
         assert_eq!(ShortcutAction::match_key(VK_TAB.0, false, false), None);
+    }
+
+    #[test]
+    fn test_phase3_shortcuts() {
+        assert_eq!(ShortcutAction::match_key(VK_F.0, true, false), Some(ShortcutAction::FindInPage));
+        assert_eq!(
+            ShortcutAction::match_key(VK_OEM_PLUS.0, true, false),
+            Some(ShortcutAction::ZoomIn)
+        );
+        assert_eq!(ShortcutAction::match_key(VK_ADD.0, true, false), Some(ShortcutAction::ZoomIn));
+        assert_eq!(
+            ShortcutAction::match_key(VK_OEM_MINUS.0, true, false),
+            Some(ShortcutAction::ZoomOut)
+        );
+        assert_eq!(
+            ShortcutAction::match_key(VK_SUBTRACT.0, true, false),
+            Some(ShortcutAction::ZoomOut)
+        );
+        assert_eq!(ShortcutAction::match_key(VK_0.0, true, false), Some(ShortcutAction::ZoomReset));
+        assert_eq!(
+            ShortcutAction::match_key(VK_NUMPAD0.0, true, false),
+            Some(ShortcutAction::ZoomReset)
+        );
+        assert_eq!(ShortcutAction::match_key(VK_F12.0, false, false), Some(ShortcutAction::DevTools));
+        assert_eq!(ShortcutAction::match_key(VK_F.0, false, false), None);
+        for variant in [
+            ShortcutAction::FindInPage,
+            ShortcutAction::ZoomIn,
+            ShortcutAction::ZoomOut,
+            ShortcutAction::ZoomReset,
+            ShortcutAction::DevTools,
+        ] {
+            assert_eq!(ShortcutAction::from_wparam(variant as usize), Some(variant));
+        }
     }
 }

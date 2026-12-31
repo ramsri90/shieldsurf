@@ -33,24 +33,27 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetClientRect,
-    GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW,
-    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BN_CLICKED,
-    BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EC_LEFTMARGIN, EC_RIGHTMARGIN,
-    EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_LEFT, GA_ROOT, GWLP_USERDATA, HMENU, IDC_ARROW,
-    MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WNDCLASSEXW, WM_CHAR, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SIZE,
-    WM_SYSKEYDOWN, WM_TIMER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
-    WS_VISIBLE,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetAncestor, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BN_CLICKED, BS_OWNERDRAW,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EC_LEFTMARGIN, EC_RIGHTMARGIN, EN_KILLFOCUS,
+    EN_SETFOCUS, ES_AUTOHSCROLL, ES_LEFT, GA_ROOT, GWLP_USERDATA, HMENU, IDC_ARROW, MF_SEPARATOR,
+    MF_STRING, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW,
+    WM_CHAR, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 
+use crate::config::{BrowserConfig, SearchEngine};
 use crate::ipc::SharedShieldState;
 use crate::win::runtime::{show_message_box, wide_null};
 use crate::win::webview::{
-    is_key_down, ShortcutAction, TabWebView, WM_APP_NEW_WINDOW, WM_APP_SHORTCUT, WM_APP_SYNC_CHROME,
+    is_key_down, ShortcutAction, TabWebView, WM_APP_NEW_WINDOW, WM_APP_SEARCH_ENGINE_CHANGED,
+    WM_APP_SHORTCUT, WM_APP_SYNC_CHROME,
 };
 
 const WINDOW_CLASS_NAME: &str = "ShieldSurfMainWindow";
@@ -64,6 +67,19 @@ const ID_BTN_HOME: u16 = 104;
 const ID_OMNIBOX: u16 = 105;
 const ID_BTN_SHIELD: u16 = 106;
 const ID_BTN_PRIVATE: u16 = 107;
+const ID_BTN_SEARCH: u16 = 108;
+const ID_BTN_MENU: u16 = 109;
+
+const ID_MENU_NEW_TAB: u16 = 500;
+const ID_MENU_NEW_PRIVATE: u16 = 501;
+const ID_MENU_SEARCH_ENGINE: u16 = 502;
+const ID_MENU_SHIELDS: u16 = 503;
+const ID_MENU_FILTER_LISTS: u16 = 504;
+const ID_MENU_FIND: u16 = 505;
+const ID_MENU_ZOOM_IN: u16 = 506;
+const ID_MENU_ZOOM_OUT: u16 = 507;
+const ID_MENU_ZOOM_RESET: u16 = 508;
+const ID_MENU_DEVTOOLS: u16 = 509;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -103,6 +119,15 @@ const BASE_OMNIBOX_H: i32 = 28;
 const BASE_NAV_BTN_W: i32 = 30;
 const BASE_SHIELD_BTN_W: i32 = 72;
 const BASE_PRIV_BTN_W: i32 = 64;
+const BASE_SEARCH_BTN_W: i32 = 60;
+const BASE_MENU_BTN_W: i32 = 50;
+
+fn search_engine_button_label(engine: SearchEngine) -> &'static str {
+    match engine {
+        SearchEngine::DuckDuckGo => "DDG",
+        SearchEngine::BraveSearch | SearchEngine::LegacyRedirectToBrave => "Brave",
+    }
+}
 
 fn scale_dpi(logical: i32, dpi: u32) -> i32 {
     if dpi == 0 {
@@ -245,6 +270,8 @@ struct Controls {
     omnibox: HWND,
     btn_shield: HWND,
     btn_private: HWND,
+    btn_search: HWND,
+    btn_menu: HWND,
 }
 
 struct GdiResources {
@@ -402,6 +429,13 @@ impl WindowManager {
             .iter()
             .filter(|w| w.is_private_window)
             .count()
+    }
+
+    pub fn sync_all_windows(&self) {
+        let all: Vec<Rc<AppWindow>> = self.windows.borrow().clone();
+        for win in all {
+            win.sync_chrome(false);
+        }
     }
 
     fn find_window_for_msg(&self, hwnd: HWND) -> Option<Rc<AppWindow>> {
@@ -633,7 +667,14 @@ impl AppWindow {
         let btn_reload = make_btn("↻", ID_BTN_RELOAD)?;
         let btn_home = make_btn("⌂", ID_BTN_HOME)?;
         let btn_shield = make_btn("Shield", ID_BTN_SHIELD)?;
+        let initial_engine = self
+            .shared_state
+            .read()
+            .map(|g| g.config.search_engine_for(self.is_private_window))
+            .unwrap_or_default();
+        let btn_search = make_btn(search_engine_button_label(initial_engine), ID_BTN_SEARCH)?;
         let btn_private = make_btn("Private", ID_BTN_PRIVATE)?;
+        let btn_menu = make_btn("Menu", ID_BTN_MENU)?;
 
         let empty_w = wide_null("");
         let omnibox = unsafe {
@@ -687,6 +728,8 @@ impl AppWindow {
             omnibox,
             btn_shield,
             btn_private,
+            btn_search,
+            btn_menu,
         });
         Ok(())
     }
@@ -736,6 +779,18 @@ impl AppWindow {
                     ctrl.btn_private,
                     WM_SETFONT,
                     Some(WPARAM(gdi.tab_font.0 as usize)),
+                    ui_lp,
+                );
+                let _ = SendMessageW(
+                    ctrl.btn_search,
+                    WM_SETFONT,
+                    Some(WPARAM(gdi.tab_font.0 as usize)),
+                    ui_lp,
+                );
+                let _ = SendMessageW(
+                    ctrl.btn_menu,
+                    WM_SETFONT,
+                    Some(WPARAM(gdi.icon_font.0 as usize)),
                     ui_lp,
                 );
             }
@@ -791,13 +846,19 @@ impl AppWindow {
         let btn_h = scale_dpi(BASE_OMNIBOX_H, dpi);
         let shield_w = scale_dpi(BASE_SHIELD_BTN_W, dpi);
         let priv_w = scale_dpi(BASE_PRIV_BTN_W, dpi);
+        let search_w = scale_dpi(BASE_SEARCH_BTN_W, dpi);
+        let menu_w = scale_dpi(BASE_MENU_BTN_W, dpi);
         let row_y = strip_h + (toolbar_h - btn_h) / 2;
 
         let mut x = pad_x;
-        let priv_x = (width - pad_x - priv_w).max(x + btn_w * 4 + gap * 4 + shield_w + 48);
-        let shield_x = priv_x - gap - shield_w;
+        let right_block_w = search_w + gap + shield_w + gap + priv_w + gap + menu_w;
+        let search_x = (width - pad_x - right_block_w)
+            .max(x + btn_w * 4 + gap * 4 + scale_dpi(96, dpi));
+        let shield_x = search_x + search_w + gap;
+        let priv_x = shield_x + shield_w + gap;
+        let menu_x = priv_x + priv_w + gap;
         let omni_x = x + btn_w * 4 + gap * 4 + scale_dpi(4, dpi);
-        let omni_w = (shield_x - omni_x - scale_dpi(6, dpi)).max(40);
+        let omni_w = (search_x - omni_x - scale_dpi(6, dpi)).max(40);
         let omni_border_rect = RECT {
             left: omni_x,
             top: row_y,
@@ -829,8 +890,10 @@ impl AppWindow {
                     edit_h,
                     true,
                 );
+                let _ = MoveWindow(ctrl.btn_search, search_x, row_y, search_w, btn_h, true);
                 let _ = MoveWindow(ctrl.btn_shield, shield_x, row_y, shield_w, btn_h, true);
                 let _ = MoveWindow(ctrl.btn_private, priv_x, row_y, priv_w, btn_h, true);
+                let _ = MoveWindow(ctrl.btn_menu, menu_x, row_y, menu_w, btn_h, true);
             }
         }
 
@@ -1042,14 +1105,23 @@ impl AppWindow {
                 "Shield".to_string()
             };
             let shield_w = wide_null(&shield_label);
+            let engine_label = self
+                .shared_state
+                .read()
+                .map(|g| search_engine_button_label(g.config.search_engine_for(is_private)))
+                .unwrap_or("Brave");
+            let search_w = wide_null(engine_label);
             unsafe {
                 let _ = SetWindowTextW(ctrl.btn_shield, PCWSTR::from_raw(shield_w.as_ptr()));
+                let _ = SetWindowTextW(ctrl.btn_search, PCWSTR::from_raw(search_w.as_ptr()));
                 let _ = EnableWindow(ctrl.btn_back, can_back);
                 let _ = EnableWindow(ctrl.btn_forward, can_fwd);
                 let _ = InvalidateRect(Some(ctrl.btn_back), None, false);
                 let _ = InvalidateRect(Some(ctrl.btn_forward), None, false);
                 let _ = InvalidateRect(Some(ctrl.btn_shield), None, false);
                 let _ = InvalidateRect(Some(ctrl.btn_private), None, false);
+                let _ = InvalidateRect(Some(ctrl.btn_search), None, false);
+                let _ = InvalidateRect(Some(ctrl.btn_menu), None, false);
             }
 
             let should_update_text = force_omnibox || !self.omnibox_focused.get();
@@ -1165,6 +1237,28 @@ impl AppWindow {
             ShortcutAction::PrevTab => {
                 self.cycle_tab(false);
             }
+            ShortcutAction::FindInPage => {
+                if let (Some(tab), Some(env)) = (
+                    self.tabs.borrow().get(self.active_index.get()).cloned(),
+                    self.environment.borrow().clone(),
+                ) {
+                    if let Err(err) = tab.start_find(&env) {
+                        show_message_box(Some(self.hwnd), "Find in Page", &err, true);
+                    }
+                }
+            }
+            ShortcutAction::ZoomIn | ShortcutAction::ZoomOut | ShortcutAction::ZoomReset => {
+                if let Some(tab) = self.tabs.borrow().get(self.active_index.get()).cloned() {
+                    let _ = tab.adjust_zoom(action);
+                }
+            }
+            ShortcutAction::DevTools => {
+                if let Some(tab) = self.tabs.borrow().get(self.active_index.get()).cloned() {
+                    if let Err(err) = tab.open_dev_tools() {
+                        show_message_box(Some(self.hwnd), "Developer Tools", &err, true);
+                    }
+                }
+            }
         }
     }
 
@@ -1206,6 +1300,103 @@ impl AppWindow {
         self.sync_chrome(false);
     }
 
+    fn open_search_engine_dialog(&self) {
+        crate::win::dialogs::show_search_engine_dialog(
+            self.hwnd,
+            Arc::clone(&self.shared_state),
+        );
+        self.sync_chrome(false);
+    }
+
+    fn open_settings_menu(&self) {
+        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        let items: &[(u16, &str)] = &[
+            (ID_MENU_NEW_TAB, "New Tab\tCtrl+T"),
+            (ID_MENU_NEW_PRIVATE, "New Private Window\tCtrl+Shift+N"),
+            (ID_MENU_SEARCH_ENGINE, "Search Engine (Brave / DuckDuckGo)..."),
+            (ID_MENU_SHIELDS, "Shields for This Site..."),
+            (ID_MENU_FILTER_LISTS, "Filter Lists & Custom Rules..."),
+            (0, ""),
+            (ID_MENU_FIND, "Find in Page\tCtrl+F"),
+            (ID_MENU_ZOOM_IN, "Zoom In\tCtrl++"),
+            (ID_MENU_ZOOM_OUT, "Zoom Out\tCtrl+-"),
+            (ID_MENU_ZOOM_RESET, "Reset Zoom\tCtrl+0"),
+            (ID_MENU_DEVTOOLS, "Developer Tools\tF12"),
+        ];
+        for (id, label) in items {
+            let text = wide_null(label);
+            unsafe {
+                if *id == 0 {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                } else {
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        *id as usize,
+                        PCWSTR::from_raw(text.as_ptr()),
+                    );
+                }
+            }
+        }
+        let mut pt = POINT::default();
+        let chosen = if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            unsafe {
+                TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                    pt.x,
+                    pt.y,
+                    None,
+                    self.hwnd,
+                    None,
+                )
+                .0
+            }
+        } else {
+            0
+        };
+        unsafe {
+            let _ = DestroyMenu(menu);
+        }
+        if chosen > 0 {
+            self.handle_menu_command(chosen as u16);
+        }
+    }
+
+    fn handle_menu_command(&self, id: u16) {
+        match id {
+            ID_MENU_NEW_TAB => {
+                if let Err(err) = self.open_tab("shield://home", self.is_private_window) {
+                    show_message_box(Some(self.hwnd), "Failed to Open Tab", &err, true);
+                }
+            }
+            ID_MENU_NEW_PRIVATE => self.open_private_window(),
+            ID_MENU_SEARCH_ENGINE => self.open_search_engine_dialog(),
+            ID_MENU_SHIELDS => self.open_shield_dialog(),
+            ID_MENU_FILTER_LISTS => {
+                let changed = crate::win::dialogs::show_filter_lists_dialog(
+                    self.hwnd,
+                    Arc::clone(&self.shared_state),
+                );
+                if changed {
+                    if let Some(tab) = self.tabs.borrow().get(self.active_index.get()).cloned() {
+                        tab.reapply_cosmetics(&self.shared_state);
+                        tab.reload(&self.shared_state);
+                    }
+                }
+                self.sync_chrome(false);
+            }
+            ID_MENU_FIND => self.handle_shortcut(ShortcutAction::FindInPage),
+            ID_MENU_ZOOM_IN => self.handle_shortcut(ShortcutAction::ZoomIn),
+            ID_MENU_ZOOM_OUT => self.handle_shortcut(ShortcutAction::ZoomOut),
+            ID_MENU_ZOOM_RESET => self.handle_shortcut(ShortcutAction::ZoomReset),
+            ID_MENU_DEVTOOLS => self.handle_shortcut(ShortcutAction::DevTools),
+            _ => {}
+        }
+    }
+
     fn emit_smoke_result_and_exit(&self) {
         if self.smoke_timer_active.replace(false) {
             unsafe {
@@ -1243,6 +1434,15 @@ impl AppWindow {
         if let Some(mode) = std::env::var("SHIELDSURF_VERIFY_PHASE2").ok() {
             if mode == "1" || mode == "2" {
                 self.run_phase2_verification(&mode);
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                return;
+            }
+        }
+        if let Some(mode) = std::env::var("SHIELDSURF_VERIFY_PHASE3").ok() {
+            if mode == "1" || mode == "2" {
+                self.run_phase3_verification(&mode);
                 unsafe {
                     let _ = DestroyWindow(self.hwnd);
                 }
@@ -1792,6 +1992,262 @@ impl AppWindow {
         println!(
             "VERIFY_P2_WEBSOCKET server_received_handshake={ws_reached_server} blocked_by_engine={ws_blocked_in_engine}"
         );
+    }
+
+    fn run_phase3_verification(&self, mode: &str) {
+        let fail = |reason: &str| -> ! {
+            eprintln!("VERIFY_P3_FAIL: {reason}");
+            std::process::exit(1);
+        };
+        let pump_wait = |ms: u64| {
+            let start = std::time::Instant::now();
+            let mut msg = MSG::default();
+            while start.elapsed().as_millis() < ms as u128 {
+                unsafe {
+                    while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                        &mut msg,
+                        None,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                    )
+                    .as_bool()
+                    {
+                        let _ = TranslateMessage(&msg);
+                        let _ = DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        };
+        let eval_string = |tab: &TabWebView, js: &str| -> String {
+            let raw = tab.eval_script_sync(js).unwrap_or_default();
+            serde_json::from_str::<String>(&raw).unwrap_or(raw)
+        };
+        let home_action = |tab: &TabWebView| -> String {
+            eval_string(tab, "document.querySelector('.search-form')?.action || ''")
+        };
+        let btn_label = |win: &AppWindow| -> String {
+            win.controls
+                .borrow()
+                .as_ref()
+                .map(|c| read_window_text(c.btn_search))
+                .unwrap_or_default()
+        };
+        let cfg_json = || -> serde_json::Value {
+            let raw = std::fs::read_to_string(BrowserConfig::config_path()).unwrap_or_default();
+            serde_json::from_str(&raw).unwrap_or_default()
+        };
+
+        let tab = self
+            .tabs
+            .borrow()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| fail("no initial tab"));
+
+        if mode == "2" {
+            let json = cfg_json();
+            let normal = json["search_engine"].as_str().unwrap_or("");
+            let private = json["private_search_engine"].as_str().unwrap_or("");
+            if normal != "BraveSearch" || private != "DuckDuckGo" {
+                fail(&format!(
+                    "search engines did not survive restart: normal={normal} private={private}"
+                ));
+            }
+            let normal_btn = btn_label(self);
+            if normal_btn != "Brave" {
+                fail(&format!("normal toolbar label after restart: {normal_btn}"));
+            }
+            tab.navigate("shield://home", &self.shared_state);
+            pump_wait(700);
+            let normal_action = home_action(&tab);
+            if normal_action != "https://search.brave.com/search" {
+                fail(&format!("normal home action after restart: {normal_action}"));
+            }
+            let mgr = self.manager.upgrade().unwrap();
+            let priv_win = mgr
+                .open_window(true, "shield://home")
+                .unwrap_or_else(|e| fail(&e));
+            pump_wait(700);
+            let priv_btn = btn_label(&priv_win);
+            let ptab = priv_win.tabs.borrow().first().cloned().unwrap();
+            let priv_action = home_action(&ptab);
+            unsafe { let _ = DestroyWindow(priv_win.hwnd); }
+            if priv_btn != "DDG" || priv_action != "https://duckduckgo.com/" {
+                fail(&format!(
+                    "private window after restart: btn={priv_btn} action={priv_action}"
+                ));
+            }
+            println!(
+                "VERIFY_P3_RESTART normal_btn={normal_btn} normal_action={normal_action} priv_btn={priv_btn} priv_action={priv_action}"
+            );
+            return;
+        }
+
+        // (1) Defaults and only the two permitted search engines.
+        let initial = BrowserConfig::load();
+        if initial.search_engine != SearchEngine::BraveSearch
+            || initial.private_search_engine != SearchEngine::BraveSearch
+        {
+            fail("default search engines should be Brave Search for normal and private tabs");
+        }
+        tab.navigate("shield://home", &self.shared_state);
+        pump_wait(700);
+        let default_action = home_action(&tab);
+        let default_btn = btn_label(self);
+        if default_action != "https://search.brave.com/search" || default_btn != "Brave" {
+            fail(&format!(
+                "default home/toolbar mismatch: action={default_action} btn={default_btn}"
+            ));
+        }
+        let ctrl = *self.controls.borrow();
+        let ctrl = ctrl.as_ref().unwrap();
+        if ctrl.btn_search.0.is_null() || ctrl.btn_menu.0.is_null() {
+            fail("missing search engine or settings menu toolbar button");
+        }
+
+        // (2) Normal = DuckDuckGo, Private = Brave Search.
+        if let Ok(mut w) = self.shared_state.write() {
+            w.config.search_engine = SearchEngine::DuckDuckGo;
+            w.config.private_search_engine = SearchEngine::BraveSearch;
+            let _ = w.config.save();
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(self.hwnd),
+                WM_APP_SEARCH_ENGINE_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        pump_wait(200);
+        let ddg_btn = btn_label(self);
+        let ddg_action = home_action(&tab);
+        if ddg_btn != "DDG" || ddg_action != "https://duckduckgo.com/" {
+            fail(&format!(
+                "normal DDG switch failed: btn={ddg_btn} action={ddg_action}"
+            ));
+        }
+        let expected_ddg = crate::privacy::resolve_omnibox_input("rust browser adblock", SearchEngine::DuckDuckGo);
+        let expected_brave = crate::privacy::resolve_omnibox_input("rust browser adblock", SearchEngine::BraveSearch);
+        if expected_ddg != "https://duckduckgo.com/?q=rust+browser+adblock"
+            || expected_brave != "https://search.brave.com/search?q=rust+browser+adblock"
+        {
+            fail("omnibox engine URL resolution mismatch");
+        }
+        let query_w = wide_null("rust browser adblock");
+        unsafe {
+            let _ = SendMessageW(
+                ctrl.omnibox,
+                windows::Win32::UI::WindowsAndMessaging::WM_SETTEXT,
+                Some(WPARAM(0)),
+                Some(LPARAM(query_w.as_ptr() as isize)),
+            );
+        }
+        self.submit_omnibox();
+        let normal_omnibox_url = tab.url();
+        if normal_omnibox_url != expected_ddg {
+            fail(&format!("normal omnibox submitted to {normal_omnibox_url}, expected {expected_ddg}"));
+        }
+        tab.navigate("shield://home", &self.shared_state);
+        pump_wait(250);
+
+        let mgr = self.manager.upgrade().unwrap();
+        let priv_win = mgr
+            .open_window(true, "shield://home")
+            .unwrap_or_else(|e| fail(&e));
+        pump_wait(700);
+        let ptab = priv_win.tabs.borrow().first().cloned().unwrap();
+        let priv_btn = btn_label(&priv_win);
+        let priv_action = home_action(&ptab);
+        if priv_btn != "Brave" || priv_action != "https://search.brave.com/search" {
+            fail(&format!(
+                "private Brave switch failed: btn={priv_btn} action={priv_action}"
+            ));
+        }
+        let priv_query_w = wide_null("rust browser adblock");
+        let priv_omni = priv_win.controls.borrow().as_ref().unwrap().omnibox;
+        unsafe {
+            let _ = SendMessageW(
+                priv_omni,
+                windows::Win32::UI::WindowsAndMessaging::WM_SETTEXT,
+                Some(WPARAM(0)),
+                Some(LPARAM(priv_query_w.as_ptr() as isize)),
+            );
+        }
+        priv_win.submit_omnibox();
+        let priv_omnibox_url = ptab.url();
+        if priv_omnibox_url != expected_brave {
+            fail(&format!(
+                "private omnibox submitted to {priv_omnibox_url}, expected {expected_brave}"
+            ));
+        }
+        println!(
+            "VERIFY_P3_ENGINES ddg_omnibox={normal_omnibox_url} brave_omnibox={priv_omnibox_url}"
+        );
+
+        // (3) Switch to Normal = Brave Search, Private = DuckDuckGo and persist for restart check.
+        if let Ok(mut w) = self.shared_state.write() {
+            w.config.search_engine = SearchEngine::BraveSearch;
+            w.config.private_search_engine = SearchEngine::DuckDuckGo;
+            let _ = w.config.save();
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(self.hwnd),
+                WM_APP_SEARCH_ENGINE_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        pump_wait(250);
+        let json = cfg_json();
+        if json["search_engine"] != "BraveSearch" || json["private_search_engine"] != "DuckDuckGo" {
+            fail(&format!("config.json did not persist both engines: {json}"));
+        }
+        let normal_btn = btn_label(self);
+        let priv_btn = btn_label(&priv_win);
+        if normal_btn != "Brave" || priv_btn != "DDG" {
+            fail(&format!(
+                "cross-window search button sync failed: normal={normal_btn} private={priv_btn}"
+            ));
+        }
+        ptab.navigate("shield://home", &self.shared_state);
+        tab.navigate("shield://home", &self.shared_state);
+        pump_wait(700);
+        let normal_action = home_action(&tab);
+        let priv_action = home_action(&ptab);
+        if normal_action != "https://search.brave.com/search"
+            || priv_action != "https://duckduckgo.com/"
+        {
+            fail(&format!(
+                "per-window home action mismatch: normal={normal_action} private={priv_action}"
+            ));
+        }
+        println!(
+            "VERIFY_P3_SELECTION normal_btn={normal_btn} normal_action={normal_action} priv_btn={priv_btn} priv_action={priv_action}"
+        );
+
+        // (4) Zoom shortcuts & native WebView2 Find API.
+        let z_start = tab.zoom_factor().unwrap_or_else(|e| fail(&e));
+        let z_in = tab.adjust_zoom(ShortcutAction::ZoomIn).unwrap_or_else(|e| fail(&e));
+        let z_out = tab.adjust_zoom(ShortcutAction::ZoomOut).unwrap_or_else(|e| fail(&e));
+        let z_reset = tab.adjust_zoom(ShortcutAction::ZoomReset).unwrap_or_else(|e| fail(&e));
+        if (z_start - 1.0).abs() > 0.01
+            || (z_in - 1.1).abs() > 0.01
+            || (z_out - 1.0).abs() > 0.01
+            || (z_reset - 1.0).abs() > 0.01
+        {
+            fail(&format!("zoom steps invalid: {z_start} {z_in} {z_out} {z_reset}"));
+        }
+        let env = self.environment.borrow().clone().unwrap_or_else(|| fail("missing WebView2 environment"));
+        tab.start_find(&env).unwrap_or_else(|e| fail(&e));
+        tab.stop_find().unwrap_or_else(|e| fail(&e));
+        println!("VERIFY_P3_ZOOM_FIND zoom_in={z_in:.2} zoom_out={z_out:.2} zoom_reset={z_reset:.2} find_ok=true");
+
+        unsafe { let _ = DestroyWindow(priv_win.hwnd); }
+        pump_wait(150);
     }
 
     fn paint(&self, hdc: HDC) {
@@ -2373,6 +2829,12 @@ unsafe extern "system" fn main_wnd_proc(
                 (ID_BTN_PRIVATE, BN_CLICKED) => {
                     app.open_private_window();
                 }
+                (ID_BTN_SEARCH, BN_CLICKED) => {
+                    app.open_search_engine_dialog();
+                }
+                (ID_BTN_MENU, BN_CLICKED) => {
+                    app.open_settings_menu();
+                }
                 (ID_OMNIBOX, EN_SETFOCUS) => {
                     app.omnibox_focused.set(true);
                     app.invalidate_chrome();
@@ -2407,6 +2869,19 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_APP_SYNC_CHROME => {
             app.sync_chrome(false);
+            LRESULT(0)
+        }
+        WM_APP_SEARCH_ENGINE_CHANGED => {
+            app.sync_chrome(false);
+            if let Some(mgr) = app.manager.upgrade() {
+                mgr.sync_all_windows();
+            }
+            // Re-render an open New Tab page so its search form reflects the new engine immediately.
+            if let Some(tab) = app.tabs.borrow().get(app.active_index.get()).cloned() {
+                if tab.url().starts_with("shield://") {
+                    tab.navigate("shield://home", &app.shared_state);
+                }
+            }
             LRESULT(0)
         }
         WM_APP_NEW_WINDOW => {
