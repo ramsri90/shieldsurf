@@ -1219,12 +1219,14 @@ name = "shieldsurf"
 version = "0.1.0"
 dependencies = [
  "adblock",
+ "base64 0.22.1",
  "gdk",
  "gio",
  "glib",
  "gtk",
  "javascriptcore-rs",
  "libc",
+ "psl",
  "serde",
  "serde_json",
  "soup3",

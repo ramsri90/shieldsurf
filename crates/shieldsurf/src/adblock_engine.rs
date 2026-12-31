@@ -268,6 +268,14 @@ pub fn download_filter_list(list: &FilterListConfig) -> Result<usize, String> {
 /// Downloads a remote uBlock Origin / EasyList filter list on Windows using `ureq`.
 #[cfg(windows)]
 pub fn download_filter_list(list: &FilterListConfig) -> Result<usize, String> {
+    download_filter_list_into(list, &BrowserConfig::lists_dir())
+}
+
+#[cfg(windows)]
+pub fn download_filter_list_into(
+    list: &FilterListConfig,
+    lists_dir: &std::path::Path,
+) -> Result<usize, String> {
     use std::io::Read;
 
     let agent = ureq::AgentBuilder::new()
@@ -300,9 +308,19 @@ pub fn download_filter_list(list: &FilterListConfig) -> Result<usize, String> {
         return Err(format!("Empty filter list returned from {}", list.name));
     }
 
-    fs::create_dir_all(BrowserConfig::lists_dir())
-        .map_err(|e| format!("Cannot create lists dir: {e}"))?;
-    fs::write(list_file_path(&list.id), text)
+    let safe_id: String = list
+        .id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    fs::create_dir_all(lists_dir).map_err(|e| format!("Cannot create lists dir: {e}"))?;
+    fs::write(lists_dir.join(format!("{safe_id}.txt")), text)
         .map_err(|e| format!("Cannot write list file: {e}"))?;
 
     Ok(count)
@@ -390,5 +408,28 @@ mod tests {
         ];
         let built = ShieldEngine::build_fresh(&cfg, 1);
         assert_eq!(estimate_rule_count(&cfg), built.active_rules_count);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_failed_list_download_preserves_old_cache() {
+        let dir = std::env::temp_dir().join(format!("shieldsurf_dl_keep_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let cached_path = dir.join("test_list.txt");
+        let old_rules = "||cached-old-ad.example^\n";
+        fs::write(&cached_path, old_rules).unwrap();
+
+        let list = FilterListConfig {
+            id: "test_list".to_string(),
+            name: "Test List".to_string(),
+            url: "http://127.0.0.1:1/unreachable.txt".to_string(),
+            enabled: true,
+            rule_count: 1,
+            last_updated: None,
+        };
+        let res = download_filter_list_into(&list, &dir);
+        assert!(res.is_err());
+        assert_eq!(fs::read_to_string(&cached_path).unwrap(), old_rules);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,3 +1,5 @@
+mod adblock_bridge;
+mod dialogs;
 mod runtime;
 mod webview;
 mod window;
@@ -162,6 +164,36 @@ pub fn launch_browser(
 
     if let Some(secs) = smoke_test_secs {
         app.start_smoke_timer(secs);
+    } else {
+        // Background sync for enabled filter lists that have not been cached locally yet.
+        let sync_state = Arc::clone(&shared_state);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let lists = sync_state
+                .read()
+                .map(|g| g.config.filter_lists.clone())
+                .unwrap_or_default();
+            let mut updates: Vec<(String, usize)> = Vec::new();
+            for list in lists.iter().filter(|l| l.enabled) {
+                if !crate::adblock_engine::list_file_path(&list.id).exists() {
+                    if let Ok(cnt) = crate::adblock_engine::download_filter_list(list) {
+                        updates.push((list.id.clone(), cnt));
+                    }
+                }
+            }
+            if !updates.is_empty() {
+                if let Ok(mut w) = sync_state.write() {
+                    for (lid, cnt) in updates {
+                        if let Some(item) = w.config.filter_lists.iter_mut().find(|l| l.id == lid) {
+                            item.rule_count = cnt;
+                            item.last_updated = Some("synced".to_string());
+                        }
+                    }
+                    let _ = w.config.save();
+                    let _ = crate::app_core::rebuild_and_persist_engine(&mut w);
+                }
+            }
+        });
     }
 
     manager.run_message_loop();

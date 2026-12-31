@@ -5,13 +5,17 @@ use std::sync::{mpsc, Arc, RwLock};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment10,
-    COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    ICoreWebView2WebResourceRequest, COREWEBVIEW2_KEY_EVENT_KIND,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
-    DocumentTitleChangedEventHandler, NavigationCompletedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    CreateCoreWebView2ControllerCompletedHandler, DocumentTitleChangedEventHandler,
+    ExecuteScriptCompletedHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::core::{BOOL, Error as WinError, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT, WPARAM};
@@ -21,7 +25,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::app_core::TabMeta;
-use crate::ipc::SharedShieldState;
+use crate::ipc::{RequestDecision, SharedShieldState};
+use crate::win::adblock_bridge::{
+    build_cosmetic_injection_script, bytes_to_istream, decode_data_uri, map_resource_context,
+    validate_web_message, ValidatedWebMessage,
+};
 use crate::win::runtime::{wait_with_pump_w, wide_null, PumpError};
 
 pub const WM_APP_SYNC_CHROME: u32 = WM_APP + 1;
@@ -89,6 +97,8 @@ struct EventTokens {
     source_changed: i64,
     new_window_requested: i64,
     accelerator_key_pressed: i64,
+    web_resource_requested: i64,
+    web_message_received: i64,
 }
 
 struct TabCloseGuard {
@@ -125,6 +135,16 @@ impl TabCloseGuard {
                     .controller
                     .remove_AcceleratorKeyPressed(tokens.accelerator_key_pressed);
             }
+            if tokens.web_resource_requested != 0 {
+                let _ = self
+                    .webview
+                    .remove_WebResourceRequested(tokens.web_resource_requested);
+            }
+            if tokens.web_message_received != 0 {
+                let _ = self
+                    .webview
+                    .remove_WebMessageReceived(tokens.web_message_received);
+            }
             let _ = self.controller.SetIsVisible(false);
             let _ = self.controller.Close();
         }
@@ -139,7 +159,6 @@ impl Drop for TabCloseGuard {
 
 #[derive(Clone)]
 pub struct TabWebView {
-    #[allow(dead_code)]
     pub id: u64,
     pub is_private: bool,
     pub meta: Rc<RefCell<TabMeta>>,
@@ -152,6 +171,10 @@ pub struct TabWebView {
     showing_shield_url: Rc<RefCell<Option<String>>>,
     /// Set when navigating back/forward via our history stack so we don't truncate forward entries.
     suppress_history_push: Rc<Cell<bool>>,
+    /// Armed when the user explicitly clicks "Block Element on Page (uBO Picker)".
+    picker_armed: Rc<Cell<bool>>,
+    /// Active document-created script ID for scriptlets/cosmetics, replaced on navigation.
+    cosmetic_script_id: Rc<RefCell<Option<String>>>,
 }
 
 impl TabWebView {
@@ -267,19 +290,24 @@ impl TabWebView {
         let meta = Rc::new(RefCell::new(TabMeta::new(id, id, initial_url, is_private)));
         let showing_shield_url = Rc::new(RefCell::new(None::<String>));
         let suppress_history_push = Rc::new(Cell::new(false));
+        let picker_armed = Rc::new(Cell::new(false));
+        let cosmetic_script_id = Rc::new(RefCell::new(None));
         let mut tokens = EventTokens::default();
 
-        // Phase 1: intentionally DO NOT register WebMessageReceived (untrusted web content).
         register_event_handlers(
             parent_hwnd,
             id,
             is_private,
+            env,
             &controller,
             &webview,
             &meta,
             &showing_shield_url,
             &suppress_history_push,
+            &picker_armed,
+            &cosmetic_script_id,
             &pending_new_windows,
+            shared_state,
             &mut tokens,
         );
 
@@ -300,6 +328,8 @@ impl TabWebView {
             close_guard,
             showing_shield_url,
             suppress_history_push,
+            picker_armed,
+            cosmetic_script_id,
         };
 
         tab.navigate(initial_url, shared_state);
@@ -489,6 +519,40 @@ impl TabWebView {
         }
     }
 
+    pub fn start_element_picker(&self) {
+        self.picker_armed.set(true);
+        let script_w = wide_null(crate::ubo_resources::element_picker_script());
+        unsafe {
+            let _ = self
+                .webview
+                .ExecuteScript(PCWSTR::from_raw(script_w.as_ptr()), None);
+        }
+    }
+
+    pub fn reapply_cosmetics(&self, shared_state: &Arc<RwLock<SharedShieldState>>) {
+        let url = self.url();
+        inject_cosmetics_into_webview(&self.webview, &url, shared_state);
+    }
+
+    pub fn eval_script_sync(&self, script: &str) -> Result<String, String> {
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |err, result_str| {
+            let res = match err {
+                Ok(()) => Ok(result_str),
+                Err(e) => Err(format!("ExecuteScript failed: {}", e.message())),
+            };
+            let _ = tx.send(res);
+            Ok(())
+        }));
+        let script_w = wide_null(script);
+        unsafe {
+            self.webview
+                .ExecuteScript(PCWSTR::from_raw(script_w.as_ptr()), &handler)
+        }
+        .map_err(|e| format!("ExecuteScript call failed: {}", e.message()))?;
+        wait_with_pump_w(rx).map_err(|e| format!("ExecuteScript pump failed: {e:?}"))?
+    }
+
     pub fn url(&self) -> String {
         self.meta.borrow().url.clone()
     }
@@ -536,25 +600,292 @@ fn is_internal_blank_uri(uri: &str) -> bool {
         || uri.starts_with("data:text/html")
 }
 
+fn set_privacy_headers(request: &ICoreWebView2WebResourceRequest) {
+    if let Ok(headers) = unsafe { request.Headers() } {
+        let gpc_k = wide_null("Sec-GPC");
+        let dnt_k = wide_null("DNT");
+        let one_v = wide_null("1");
+        unsafe {
+            let _ = headers.SetHeader(PCWSTR::from_raw(gpc_k.as_ptr()), PCWSTR::from_raw(one_v.as_ptr()));
+            let _ = headers.SetHeader(PCWSTR::from_raw(dnt_k.as_ptr()), PCWSTR::from_raw(one_v.as_ptr()));
+        }
+    }
+}
+
+fn update_doc_created_cosmetics(
+    webview: &ICoreWebView2,
+    url: &str,
+    shared_state: &Arc<RwLock<SharedShieldState>>,
+    script_id_slot: &Rc<RefCell<Option<String>>>,
+) {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return;
+    }
+    let script = build_cosmetic_script_for_url(url, shared_state);
+    if let Some(old_id) = script_id_slot.borrow_mut().take() {
+        let old_w = wide_null(&old_id);
+        unsafe {
+            let _ = webview.RemoveScriptToExecuteOnDocumentCreated(PCWSTR::from_raw(old_w.as_ptr()));
+        }
+    }
+    if script.is_empty() {
+        return;
+    }
+    let slot = Rc::clone(script_id_slot);
+    let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+        move |err, id_str| {
+            if err.is_ok() && !id_str.is_empty() {
+                *slot.borrow_mut() = Some(id_str);
+            }
+            Ok(())
+        },
+    ));
+    let script_w = wide_null(&script);
+    unsafe {
+        let _ = webview.AddScriptToExecuteOnDocumentCreated(
+            PCWSTR::from_raw(script_w.as_ptr()),
+            &handler,
+        );
+    }
+}
+
+fn inject_cosmetics_into_webview(
+    webview: &ICoreWebView2,
+    url: &str,
+    shared_state: &Arc<RwLock<SharedShieldState>>,
+) {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return;
+    }
+    let script = build_cosmetic_script_for_url(url, shared_state);
+    if script.is_empty() {
+        return;
+    }
+    let script_w = wide_null(&script);
+    unsafe {
+        let _ = webview.ExecuteScript(PCWSTR::from_raw(script_w.as_ptr()), None);
+    }
+}
+
+fn build_cosmetic_script_for_url(
+    url: &str,
+    shared_state: &Arc<RwLock<SharedShieldState>>,
+) -> String {
+    let Ok(guard) = shared_state.read() else {
+        return String::new();
+    };
+    let host = crate::privacy::extract_host(url);
+    if !guard.config.is_shields_enabled_for(host.as_deref())
+        || !guard.config.cosmetic_filtering_enabled
+    {
+        return String::new();
+    }
+    let payload = guard.cosmetic_for_url_cached(url);
+    let yt = if url.contains("youtube.com") {
+        Some(crate::ubo_resources::youtube_adblock_userscript())
+    } else {
+        None
+    };
+    build_cosmetic_injection_script(&payload, yt)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn register_event_handlers(
     parent_hwnd: HWND,
     tab_id: u64,
     is_private: bool,
+    env: &ICoreWebView2Environment,
     controller: &ICoreWebView2Controller,
     webview: &ICoreWebView2,
     meta: &Rc<RefCell<TabMeta>>,
     showing_shield_url: &Rc<RefCell<Option<String>>>,
     suppress_history_push: &Rc<Cell<bool>>,
+    picker_armed: &Rc<Cell<bool>>,
+    cosmetic_script_id: &Rc<RefCell<Option<String>>>,
     pending_new_windows: &Rc<RefCell<VecDeque<(String, bool)>>>,
+    shared_state: &Arc<RwLock<SharedShieldState>>,
     tokens: &mut EventTokens,
 ) {
+    // WebResourceRequested -> single shared adblock::Engine interception
+    {
+        let all_w = wide_null("*");
+        let _ = unsafe {
+            webview.AddWebResourceRequestedFilter(
+                PCWSTR::from_raw(all_w.as_ptr()),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            )
+        };
+        let state = Arc::clone(shared_state);
+        let env = env.clone();
+        let meta = Rc::clone(meta);
+        let handler = WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let Ok(request) = (unsafe { args.Request() }) else {
+                return Ok(());
+            };
+            let mut uri_pwstr = PWSTR::null();
+            let request_uri = if unsafe { request.Uri(&mut uri_pwstr) }.is_ok() && !uri_pwstr.is_null() {
+                take_pwstr(uri_pwstr)
+            } else {
+                return Ok(());
+            };
+            if request_uri.starts_with("shield://")
+                || request_uri.starts_with("about:")
+                || request_uri.starts_with("data:")
+                || request_uri.starts_with("blob:")
+                || request_uri.starts_with("edge:")
+                || request_uri.starts_with("chrome:")
+            {
+                return Ok(());
+            }
+
+            let mut method_pwstr = PWSTR::null();
+            let method = if unsafe { request.Method(&mut method_pwstr) }.is_ok() && !method_pwstr.is_null() {
+                take_pwstr(method_pwstr).to_ascii_lowercase()
+            } else {
+                "get".to_string()
+            };
+
+            let mut ctx = Default::default();
+            let res_type = if unsafe { args.ResourceContext(&mut ctx) }.is_ok() {
+                map_resource_context(ctx)
+            } else {
+                "other"
+            };
+
+            let source_uri = meta.borrow().url.clone();
+            let decision = crate::ipc::evaluate_request_with_method(
+                &state,
+                tab_id,
+                res_type,
+                &source_uri,
+                &request_uri,
+                &method,
+            );
+
+            match decision {
+                RequestDecision::Block => {
+                    let reason_w = wide_null("Blocked by ShieldSurf");
+                    let hdrs_w = wide_null("Content-Type: text/plain");
+                    if let Ok(resp) = unsafe {
+                        env.CreateWebResourceResponse(
+                            None,
+                            403,
+                            PCWSTR::from_raw(reason_w.as_ptr()),
+                            PCWSTR::from_raw(hdrs_w.as_ptr()),
+                        )
+                    } {
+                        let _ = unsafe { args.SetResponse(Some(&resp)) };
+                    }
+                    let _ = unsafe {
+                        PostMessageW(Some(parent_hwnd), WM_APP_SYNC_CHROME, WPARAM(tab_id as usize), LPARAM(0))
+                    };
+                }
+                RequestDecision::Redirect { url, send_gpc_dnt } => {
+                    if let Some((ct, bytes)) = decode_data_uri(&url) {
+                        if let Some(stream) = bytes_to_istream(&bytes) {
+                            let ok_w = wide_null("OK");
+                            let hdr_w = wide_null(&format!(
+                                "Content-Type: {ct}\r\nAccess-Control-Allow-Origin: *"
+                            ));
+                            if let Ok(resp) = unsafe {
+                                env.CreateWebResourceResponse(
+                                    Some(&stream),
+                                    200,
+                                    PCWSTR::from_raw(ok_w.as_ptr()),
+                                    PCWSTR::from_raw(hdr_w.as_ptr()),
+                                )
+                            } {
+                                let _ = unsafe { args.SetResponse(Some(&resp)) };
+                            }
+                        }
+                    } else {
+                        let new_w = wide_null(&url);
+                        let _ = unsafe { request.SetUri(PCWSTR::from_raw(new_w.as_ptr())) };
+                        if send_gpc_dnt {
+                            set_privacy_headers(&request);
+                        }
+                    }
+                    let _ = unsafe {
+                        PostMessageW(Some(parent_hwnd), WM_APP_SYNC_CHROME, WPARAM(tab_id as usize), LPARAM(0))
+                    };
+                }
+                RequestDecision::Allow { send_gpc_dnt } => {
+                    if send_gpc_dnt {
+                        set_privacy_headers(&request);
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        if unsafe { webview.add_WebResourceRequested(&handler, &mut token) }.is_ok() {
+            tokens.web_resource_requested = token;
+        }
+    }
+
+    // WebMessageReceived -> strictly validate untrusted messages (uboPicker only when armed)
+    {
+        let state = Arc::clone(shared_state);
+        let meta = Rc::clone(meta);
+        let armed = Rc::clone(picker_armed);
+        let handler = WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut src_pw = PWSTR::null();
+            let src_uri = if unsafe { args.Source(&mut src_pw) }.is_ok() && !src_pw.is_null() {
+                take_pwstr(src_pw)
+            } else {
+                String::new()
+            };
+            let mut msg_pw = PWSTR::null();
+            let raw_msg = if unsafe { args.TryGetWebMessageAsString(&mut msg_pw) }.is_ok()
+                && !msg_pw.is_null()
+            {
+                take_pwstr(msg_pw)
+            } else {
+                return Ok(());
+            };
+
+            let page_url = meta.borrow().url.clone();
+            if let Ok(ValidatedWebMessage::UboPickerRule(rule)) =
+                validate_web_message(&src_uri, &page_url, &raw_msg)
+            {
+                if armed.replace(false) {
+                    if let Ok(mut w) = state.write() {
+                        if !w.config.custom_rules.contains(&rule) {
+                            w.config.custom_rules.push(rule);
+                            let _ = w.config.save();
+                            let _ = crate::app_core::rebuild_and_persist_engine(&mut w);
+                        }
+                    }
+                    if let Some(wv) = sender {
+                        inject_cosmetics_into_webview(&wv, &page_url, &state);
+                    }
+                    let _ = unsafe {
+                        PostMessageW(Some(parent_hwnd), WM_APP_SYNC_CHROME, WPARAM(tab_id as usize), LPARAM(0))
+                    };
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        if unsafe { webview.add_WebMessageReceived(&handler, &mut token) }.is_ok() {
+            tokens.web_message_received = token;
+        }
+    }
+
     // NavigationStarting
     {
         let meta = Rc::clone(meta);
         let shield = Rc::clone(showing_shield_url);
         let suppress = Rc::clone(suppress_history_push);
-        let handler = NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
+        let state = Arc::clone(shared_state);
+        let script_slot = Rc::clone(cosmetic_script_id);
+        let handler = NavigationStartingEventHandler::create(Box::new(move |sender, args| {
             let Some(args) = args else {
                 return Ok(());
             };
@@ -572,10 +903,19 @@ fn register_event_handlers(
                 if !keeping_shield && !uri.is_empty() && !is_internal_blank_uri(&uri) {
                     *shield.borrow_mut() = None;
                     if suppress.get() {
-                        m.url = uri;
+                        m.url = uri.clone();
                     } else {
                         m.record_navigation(&uri);
                     }
+                }
+            }
+            if !keeping_shield && (uri.starts_with("http://") || uri.starts_with("https://")) {
+                if let Ok(guard) = state.read() {
+                    guard.set_page_url(tab_id, &uri);
+                    guard.reset_page_stats(tab_id);
+                }
+                if let Some(wv) = sender {
+                    update_doc_created_cosmetics(&wv, &uri, &state, &script_slot);
                 }
             }
             let _ = unsafe { PostMessageW(Some(parent_hwnd), WM_APP_SYNC_CHROME, WPARAM(tab_id as usize), LPARAM(0)) };
@@ -592,13 +932,14 @@ fn register_event_handlers(
         let meta = Rc::clone(meta);
         let shield = Rc::clone(showing_shield_url);
         let suppress = Rc::clone(suppress_history_push);
+        let state = Arc::clone(shared_state);
         let handler = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
             let mut success = BOOL(0);
             if let Some(args) = args {
                 let _ = unsafe { args.IsSuccess(&mut success) };
             }
             suppress.set(false);
-            let live_uri = sender.and_then(|wv| {
+            let live_uri = sender.as_ref().and_then(|wv| {
                 let mut pw = PWSTR::null();
                 if unsafe { wv.Source(&mut pw) }.is_ok() && !pw.is_null() {
                     Some(take_pwstr(pw))
@@ -606,6 +947,7 @@ fn register_event_handlers(
                     None
                 }
             });
+            let completed_url;
             {
                 let mut m = meta.borrow_mut();
                 m.is_loading = false;
@@ -619,6 +961,10 @@ fn register_event_handlers(
                 if !success.as_bool() && m.title.is_empty() {
                     m.title = m.url.clone();
                 }
+                completed_url = m.url.clone();
+            }
+            if let Some(wv) = sender {
+                inject_cosmetics_into_webview(&wv, &completed_url, &state);
             }
             let _ = unsafe { PostMessageW(Some(parent_hwnd), WM_APP_SYNC_CHROME, WPARAM(tab_id as usize), LPARAM(0)) };
             Ok(())

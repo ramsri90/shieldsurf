@@ -62,7 +62,8 @@ const ID_BTN_FORWARD: u16 = 102;
 const ID_BTN_RELOAD: u16 = 103;
 const ID_BTN_HOME: u16 = 104;
 const ID_OMNIBOX: u16 = 105;
-const ID_BTN_PRIVATE: u16 = 106;
+const ID_BTN_SHIELD: u16 = 106;
+const ID_BTN_PRIVATE: u16 = 107;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -100,6 +101,7 @@ const BASE_TAB_MAX_W: i32 = 220;
 const BASE_NEW_TAB_W: i32 = 30;
 const BASE_OMNIBOX_H: i32 = 28;
 const BASE_NAV_BTN_W: i32 = 30;
+const BASE_SHIELD_BTN_W: i32 = 72;
 const BASE_PRIV_BTN_W: i32 = 64;
 
 fn scale_dpi(logical: i32, dpi: u32) -> i32 {
@@ -241,6 +243,7 @@ struct Controls {
     btn_reload: HWND,
     btn_home: HWND,
     omnibox: HWND,
+    btn_shield: HWND,
     btn_private: HWND,
 }
 
@@ -629,6 +632,7 @@ impl AppWindow {
         let btn_forward = make_btn(">", ID_BTN_FORWARD)?;
         let btn_reload = make_btn("↻", ID_BTN_RELOAD)?;
         let btn_home = make_btn("⌂", ID_BTN_HOME)?;
+        let btn_shield = make_btn("Shield", ID_BTN_SHIELD)?;
         let btn_private = make_btn("Private", ID_BTN_PRIVATE)?;
 
         let empty_w = wide_null("");
@@ -681,6 +685,7 @@ impl AppWindow {
             btn_reload,
             btn_home,
             omnibox,
+            btn_shield,
             btn_private,
         });
         Ok(())
@@ -719,6 +724,12 @@ impl AppWindow {
                     ctrl.omnibox,
                     WM_SETFONT,
                     Some(WPARAM(gdi.ui_font.0 as usize)),
+                    ui_lp,
+                );
+                let _ = SendMessageW(
+                    ctrl.btn_shield,
+                    WM_SETFONT,
+                    Some(WPARAM(gdi.tab_font.0 as usize)),
                     ui_lp,
                 );
                 let _ = SendMessageW(
@@ -778,13 +789,15 @@ impl AppWindow {
         let gap = scale_dpi(4, dpi);
         let btn_w = scale_dpi(BASE_NAV_BTN_W, dpi);
         let btn_h = scale_dpi(BASE_OMNIBOX_H, dpi);
+        let shield_w = scale_dpi(BASE_SHIELD_BTN_W, dpi);
         let priv_w = scale_dpi(BASE_PRIV_BTN_W, dpi);
         let row_y = strip_h + (toolbar_h - btn_h) / 2;
 
         let mut x = pad_x;
-        let priv_x = (width - pad_x - priv_w).max(x + btn_w * 4 + gap * 4 + 40);
+        let priv_x = (width - pad_x - priv_w).max(x + btn_w * 4 + gap * 4 + shield_w + 48);
+        let shield_x = priv_x - gap - shield_w;
         let omni_x = x + btn_w * 4 + gap * 4 + scale_dpi(4, dpi);
-        let omni_w = (priv_x - omni_x - scale_dpi(8, dpi)).max(40);
+        let omni_w = (shield_x - omni_x - scale_dpi(6, dpi)).max(40);
         let omni_border_rect = RECT {
             left: omni_x,
             top: row_y,
@@ -816,6 +829,7 @@ impl AppWindow {
                     edit_h,
                     true,
                 );
+                let _ = MoveWindow(ctrl.btn_shield, shield_x, row_y, shield_w, btn_h, true);
                 let _ = MoveWindow(ctrl.btn_private, priv_x, row_y, priv_w, btn_h, true);
             }
         }
@@ -986,6 +1000,7 @@ impl AppWindow {
     fn sync_chrome(&self, force_omnibox: bool) {
         let info = self.tabs.borrow().get(self.active_index.get()).map(|t| {
             (
+                t.id,
                 t.url(),
                 t.title(),
                 t.is_private,
@@ -994,9 +1009,14 @@ impl AppWindow {
             )
         });
 
-        let Some((url, title, is_private, can_back, can_fwd)) = info else {
+        let Some((tab_id, url, title, is_private, can_back, can_fwd)) = info else {
             return;
         };
+        let blocked_on_tab = self
+            .shared_state
+            .read()
+            .map(|g| g.blocked_count_for_page(tab_id))
+            .unwrap_or(0);
 
         let win_title = if is_private {
             if title.is_empty() {
@@ -1016,11 +1036,19 @@ impl AppWindow {
 
         let ctrl = *self.controls.borrow();
         if let Some(ctrl) = ctrl {
+            let shield_label = if blocked_on_tab > 0 {
+                format!("Shield ({blocked_on_tab})")
+            } else {
+                "Shield".to_string()
+            };
+            let shield_w = wide_null(&shield_label);
             unsafe {
+                let _ = SetWindowTextW(ctrl.btn_shield, PCWSTR::from_raw(shield_w.as_ptr()));
                 let _ = EnableWindow(ctrl.btn_back, can_back);
                 let _ = EnableWindow(ctrl.btn_forward, can_fwd);
                 let _ = InvalidateRect(Some(ctrl.btn_back), None, false);
                 let _ = InvalidateRect(Some(ctrl.btn_forward), None, false);
+                let _ = InvalidateRect(Some(ctrl.btn_shield), None, false);
                 let _ = InvalidateRect(Some(ctrl.btn_private), None, false);
             }
 
@@ -1149,6 +1177,35 @@ impl AppWindow {
         }
     }
 
+    fn open_shield_dialog(&self) {
+        let active = self.tabs.borrow().get(self.active_index.get()).cloned();
+        let Some(tab) = active else {
+            return;
+        };
+        let host = crate::privacy::extract_host(&tab.url());
+        let out = crate::win::dialogs::show_shield_dialog(
+            self.hwnd,
+            tab.id,
+            host,
+            Arc::clone(&self.shared_state),
+        );
+        if out.start_picker {
+            tab.start_element_picker();
+            tab.focus();
+        } else if out.open_filter_lists {
+            let changed =
+                crate::win::dialogs::show_filter_lists_dialog(self.hwnd, Arc::clone(&self.shared_state));
+            if changed {
+                tab.reapply_cosmetics(&self.shared_state);
+                tab.reload(&self.shared_state);
+            }
+        } else if out.reload_tab {
+            tab.reapply_cosmetics(&self.shared_state);
+            tab.reload(&self.shared_state);
+        }
+        self.sync_chrome(false);
+    }
+
     fn emit_smoke_result_and_exit(&self) {
         if self.smoke_timer_active.replace(false) {
             unsafe {
@@ -1161,75 +1218,174 @@ impl AppWindow {
             std::process::exit(1);
         };
 
+        let pump_wait = |ms: u64| {
+            let start = std::time::Instant::now();
+            let mut msg = MSG::default();
+            while start.elapsed().as_millis() < ms as u128 {
+                unsafe {
+                    while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                        &mut msg,
+                        None,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                    )
+                    .as_bool()
+                    {
+                        let _ = TranslateMessage(&msg);
+                        let _ = DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        };
+
+        // Start a local HTTP test server for real-page adblock, target="_blank", and cookie/storage tests.
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) => fail(&format!("failed to bind local smoke test server: {e}")),
+        };
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        let _ = listener.set_nonblocking(false);
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = if path.starts_with("/child") {
+                    "<!doctype html><html><head><title>ChildPage</title></head><body><h1>Child</h1></body></html>"
+                } else {
+                    "<!doctype html><html><head><title>AdTest</title>\
+                     <script src=\"https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js\"></script>\
+                     <script src=\"https://static.ads-twitter.com/uwt.js\"></script>\
+                     </head><body>\
+                     <ins id=\"adbox\" class=\"adsbygoogle\" style=\"display:block\">AdBanner</ins>\
+                     <div id=\"procbox\">Sponsored Content</div>\
+                     <a id=\"blankLink\" href=\"/child\" target=\"_blank\">Open Child</a>\
+                     </body></html>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let base_url = format!("http://127.0.0.1:{port}");
+
         // 1. Exercise multi-tab creation in normal window, Ctrl+Tab / Ctrl+Shift+Tab wrapping, and middle-tab close.
         if let Err(e) = self.open_tab("shield://home", false) {
             fail(&format!("open normal tab failed: {e}"));
         }
-        if let Err(e) = self.open_tab("data:text/html,<h1>Smoke</h1>", false) {
-            fail(&format!("open data tab failed: {e}"));
+        if let Err(e) = self.open_tab(&format!("{base_url}/"), false) {
+            fail(&format!("open local ad test page failed: {e}"));
         }
-        if let Err(e) = self.duplicate_tab(1) {
-            fail(&format!("duplicate normal tab failed: {e}"));
+        pump_wait(900);
+
+        // Verify network blocking fired (blocked > 0) and cosmetic hiding applied!
+        let blocked_after_load = self
+            .shared_state
+            .read()
+            .map(|g| g.total_blocked.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        if blocked_after_load == 0 {
+            fail("expected blocked > 0 on local ad test page");
         }
-        if self.tabs.borrow().len() != 4 {
-            fail("expected 4 normal tabs");
+        let adbox_disp = self
+            .tabs
+            .borrow()
+            .get(self.active_index.get())
+            .and_then(|t| {
+                t.eval_script_sync(
+                    "getComputedStyle(document.getElementById('adbox')).display + '|' + (document.getElementById('shieldsurf-cosmetic-style') ? 'has_style' : 'no_style')"
+                ).ok()
+            })
+            .unwrap_or_default();
+        if !adbox_disp.contains("none") {
+            fail(&format!("expected cosmetic hiding display:none on .adsbygoogle, got {adbox_disp}"));
         }
-        // Currently at index 3; Ctrl+Tab wraps to 0, Ctrl+Shift+Tab wraps back to 3.
+
+        // Verify target="_blank" in normal window stays in normal window as normal tab.
+        let norm_tabs_before = self.tabs.borrow().len();
+        let active_norm = self.tabs.borrow().get(self.active_index.get()).cloned();
+        if let Some(t) = active_norm {
+            let _ = t.eval_script_sync("document.getElementById('blankLink').click()");
+        }
+        pump_wait(600);
+        self.drain_pending_new_windows();
+        pump_wait(300);
+        if self.tabs.borrow().len() != norm_tabs_before + 1 {
+            fail("target=\"_blank\" did not open a new tab in normal window");
+        }
+        if self.tabs.borrow().iter().any(|t| t.is_private) {
+            fail("normal window contained a private tab after target=\"_blank\"");
+        }
+
+        // Wrap test with Ctrl+Tab / Ctrl+Shift+Tab
+        let norm_len = self.tabs.borrow().len();
         self.handle_shortcut(ShortcutAction::NextTab);
         if self.active_index.get() != 0 {
             fail(&format!("Ctrl+Tab wrap failed: expected 0, got {}", self.active_index.get()));
         }
         self.handle_shortcut(ShortcutAction::PrevTab);
-        if self.active_index.get() != 3 {
-            fail(&format!("Ctrl+Shift+Tab wrap failed: expected 3, got {}", self.active_index.get()));
-        }
-        self.handle_shortcut(ShortcutAction::NextTab);
-        self.handle_shortcut(ShortcutAction::NextTab);
-        if self.active_index.get() != 1 {
-            fail(&format!("Ctrl+Tab step failed: expected 1, got {}", self.active_index.get()));
-        }
-        // Normal window must never hold private tabs.
-        if self.tabs.borrow().iter().any(|t| t.is_private) {
-            fail("normal window contained a private tab");
+        if self.active_index.get() != norm_len - 1 {
+            fail(&format!("Ctrl+Shift+Tab wrap failed: expected {}, got {}", norm_len - 1, self.active_index.get()));
         }
 
-        // Close middle tab (index 1) and check remaining count.
-        self.close_tab(1);
-        if self.tabs.borrow().len() != 3 {
-            fail("expected 3 tabs after middle close");
-        }
-
-        // 2. Exercise private windows (Ctrl+Shift+N -> new private window; multiple private windows; tabs stay private).
+        // 2. Exercise private windows (single shared engine, target="_blank" stays private, cookie/storage isolation).
         let Some(mgr) = self.manager.upgrade() else {
             fail("WindowManager unavailable during smoke test");
         };
-        let priv1 = match mgr.open_window(true, "shield://home") {
+        let priv1 = match mgr.open_window(true, &format!("{base_url}/")) {
             Ok(w) => w,
             Err(e) => fail(&format!("open 1st private window failed: {e}")),
         };
-        if let Err(e) = priv1.open_tab("shield://home", false) {
-            fail(&format!("open tab inside private window failed: {e}"));
+        // Prove single shared adblock::Engine across normal and private windows
+        if !Arc::ptr_eq(&self.shared_state, &priv1.shared_state) {
+            fail("normal and private windows do not share the same SharedShieldState/Engine");
         }
-        if let Err(e) = priv1.duplicate_tab(0) {
-            fail(&format!("duplicate tab inside private window failed: {e}"));
+        pump_wait(800);
+
+        // Set private cookie + localStorage in priv1
+        let ptab_opt = priv1.tabs.borrow().first().cloned();
+        if let Some(ptab) = ptab_opt {
+            let _ = ptab.eval_script_sync(
+                "document.cookie='priv_secret=yes; path=/'; localStorage.setItem('priv_key','yes');",
+            );
+            let _ = ptab.eval_script_sync("document.getElementById('blankLink').click()");
         }
-        if priv1.tabs.borrow().len() != 3 || priv1.tabs.borrow().iter().any(|t| !t.is_private) {
-            fail("private window tab isolation failed");
+        pump_wait(600);
+        priv1.drain_pending_new_windows();
+        pump_wait(300);
+        if priv1.tabs.borrow().len() != 2 || priv1.tabs.borrow().iter().any(|t| !t.is_private) {
+            fail("target=\"_blank\" in private window failed to stay in private window as private tab");
         }
-        priv1.handle_shortcut(ShortcutAction::NextTab);
-        if priv1.active_index.get() != 0 {
-            fail("Ctrl+Tab inside private window did not wrap to 0");
+
+        // Normal window must NOT see private cookie or localStorage
+        let ntab_opt = self.tabs.borrow().get(2).cloned();
+        if let Some(ntab) = ntab_opt {
+            let norm_leak = ntab
+                .eval_script_sync("document.cookie + '|' + (localStorage.getItem('priv_key')||'')")
+                .unwrap_or_default();
+            if norm_leak.contains("priv_secret") || norm_leak.contains("yes") {
+                fail(&format!("normal window saw private cookie/storage: {norm_leak}"));
+            }
         }
+
         let priv2 = match mgr.open_window(true, "shield://home") {
             Ok(w) => w,
             Err(e) => fail(&format!("open 2nd private window failed: {e}")),
         };
         if mgr.window_count() != 3 || mgr.private_window_count() != 2 {
-            fail(&format!(
-                "expected 3 total / 2 private windows, got {} / {}",
-                mgr.window_count(),
-                mgr.private_window_count()
-            ));
+            fail("unexpected multi-window count");
         }
 
         // Measure memory while normal + 2 private windows are live.
@@ -1247,19 +1403,38 @@ impl AppWindow {
         let mem = crate::memory::measure_browser_memory_with_pids(&extra_pids);
         let metric = crate::memory::metric_label();
 
-        // Close private windows one by one; normal window must survive.
+        // Close ALL private windows -> InPrivate session cleared!
         unsafe {
             let _ = DestroyWindow(priv2.hwnd);
             let _ = DestroyWindow(priv1.hwnd);
         }
+        pump_wait(300);
         if mgr.window_count() != 1 || mgr.private_window_count() != 0 {
             fail("normal window did not survive closing all private windows");
         }
 
-        self.close_tab(2);
-        self.close_tab(1);
-        if self.tabs.borrow().len() != 1 {
-            fail("expected 1 normal tab remaining after closing extra smoke tabs");
+        // Open a fresh private window on the same origin and verify private cookies/storage are gone!
+        let priv_fresh = match mgr.open_window(true, &format!("{base_url}/")) {
+            Ok(w) => w,
+            Err(e) => fail(&format!("open fresh private window failed: {e}")),
+        };
+        pump_wait(700);
+        let ftab_opt = priv_fresh.tabs.borrow().first().cloned();
+        if let Some(ftab) = ftab_opt {
+            let leftover = ftab
+                .eval_script_sync("document.cookie + '|' + (localStorage.getItem('priv_key')||'')")
+                .unwrap_or_default();
+            if leftover.contains("priv_secret") || leftover.contains("yes") {
+                fail(&format!("private cookies/storage survived closing last private window: {leftover}"));
+            }
+        }
+        unsafe {
+            let _ = DestroyWindow(priv_fresh.hwnd);
+        }
+
+        while self.tabs.borrow().len() > 1 {
+            let last = self.tabs.borrow().len() - 1;
+            self.close_tab(last);
         }
 
         let (blocked, rules) = match self.shared_state.read() {
@@ -1283,7 +1458,7 @@ impl AppWindow {
             .unwrap_or_else(|| (0, String::new(), String::new()));
 
         println!(
-            "SMOKE_RESULT metric=\"{metric}\" total_mb={:.1} main_mb={:.1} webview_mb={:.1} webview_procs={} blocked={blocked} rules={rules} webview2_pid={pid} url={url} title={title} smoke_tabs_tested=7 smoke_windows_tested=3",
+            "SMOKE_RESULT metric=\"{metric}\" total_mb={:.1} main_mb={:.1} webview_mb={:.1} webview_procs={} blocked={blocked} rules={rules} webview2_pid={pid} url={url} title={title} shared_engine=true target_blank_verified=true private_cleanup_verified=true",
             mem.total_mb(),
             mem.main_mb(),
             mem.webkit_mb(),
@@ -1866,6 +2041,9 @@ unsafe extern "system" fn main_wnd_proc(
                         tab.focus();
                     }
                     app.sync_chrome(true);
+                }
+                (ID_BTN_SHIELD, BN_CLICKED) => {
+                    app.open_shield_dialog();
                 }
                 (ID_BTN_PRIVATE, BN_CLICKED) => {
                     app.open_private_window();

@@ -22,6 +22,7 @@ soup = { package = "soup3", version = "0.9" }
 webkit2gtk = { version = "3.1.0", features = ["v2_40"] }
 
 [target.'cfg(windows)'.dependencies]
+base64 = "0.22"
 ureq = { version = "2", default-features = false, features = ["native-tls"] }
 webview2-com = "0.38"
 windows = { version = "0.61", features = [
@@ -30,6 +31,7 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
@@ -40,5 +42,6 @@ windows = { version = "0.61", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
