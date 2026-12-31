@@ -1,0 +1,1645 @@
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
+
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
+    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_MEDIUM,
+    FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    PS_SOLID, SRCCOPY, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, EM_SETMARGINS, EM_SETCUEBANNER, EM_SETSEL, ODS_DISABLED, ODS_SELECTED,
+    ODT_BUTTON, WM_MOUSELEAVE,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+    VK_ESCAPE, VK_RETURN, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MoveWindow,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BN_CLICKED, BS_OWNERDRAW,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EC_LEFTMARGIN, EC_RIGHTMARGIN, EN_KILLFOCUS,
+    EN_SETFOCUS, ES_AUTOHSCROLL, ES_LEFT, GWLP_USERDATA, HMENU, IDC_ARROW, MINMAXINFO, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW, WM_CHAR,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+};
+
+use crate::ipc::SharedShieldState;
+use crate::win::runtime::{show_message_box, wide_null};
+use crate::win::webview::{
+    is_key_down, ShortcutAction, TabWebView, WM_APP_NEW_WINDOW, WM_APP_SHORTCUT, WM_APP_SYNC_CHROME,
+};
+
+const WINDOW_CLASS_NAME: &str = "ShieldSurfMainWindow";
+const OMNIBOX_SUBCLASS_ID: usize = 1;
+const SMOKE_TIMER_ID: usize = 1001;
+
+const ID_BTN_BACK: u16 = 101;
+const ID_BTN_FORWARD: u16 = 102;
+const ID_BTN_RELOAD: u16 = 103;
+const ID_BTN_HOME: u16 = 104;
+const ID_OMNIBOX: u16 = 105;
+const ID_BTN_PRIVATE: u16 = 106;
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+// Dark theme palette matching ShieldSurf's dark aesthetic (#111827 / #1e1e2e + teal/purple accents).
+const COLOR_BG: COLORREF = rgb(0x11, 0x18, 0x27);
+const COLOR_TOOLBAR: COLORREF = rgb(0x1b, 0x23, 0x33);
+const COLOR_BORDER: COLORREF = rgb(0x2a, 0x36, 0x4b);
+const COLOR_TAB_ACTIVE: COLORREF = rgb(0x24, 0x30, 0x46);
+const COLOR_TAB_INACTIVE: COLORREF = rgb(0x16, 0x1e, 0x2e);
+const COLOR_TAB_HOVER: COLORREF = rgb(0x1f, 0x2a, 0x3d);
+const COLOR_TAB_PRIVATE_ACTIVE: COLORREF = rgb(0x3a, 0x22, 0x56);
+const COLOR_TAB_PRIVATE_INACTIVE: COLORREF = rgb(0x23, 0x17, 0x35);
+const COLOR_TAB_PRIVATE_HOVER: COLORREF = rgb(0x2e, 0x1d, 0x45);
+const COLOR_ACCENT_NORMAL: COLORREF = rgb(0x52, 0xa3, 0xa3);
+const COLOR_ACCENT_PRIVATE: COLORREF = rgb(0xa8, 0x55, 0xf7);
+const COLOR_OMNIBOX_BG: COLORREF = rgb(0x0f, 0x17, 0x2a);
+const COLOR_OMNIBOX_BORDER: COLORREF = rgb(0x33, 0x41, 0x55);
+const COLOR_BTN_HOVER: COLORREF = rgb(0x29, 0x35, 0x48);
+const COLOR_BTN_PRESSED: COLORREF = rgb(0x33, 0x41, 0x55);
+const COLOR_PRIVATE_BTN_BG: COLORREF = rgb(0x32, 0x1d, 0x4a);
+const COLOR_TEXT: COLORREF = rgb(0xe5, 0xe7, 0xeb);
+const COLOR_TEXT_MUTED: COLORREF = rgb(0x94, 0xa3, 0xb8);
+const COLOR_TEXT_DISABLED: COLORREF = rgb(0x4b, 0x55, 0x63);
+const COLOR_CLOSE_HOVER: COLORREF = rgb(0xef, 0x44, 0x44);
+
+// Base logical sizes at 96 DPI.
+const BASE_TAB_STRIP_H: i32 = 36;
+const BASE_TOOLBAR_H: i32 = 42;
+const BASE_TAB_MIN_W: i32 = 96;
+const BASE_TAB_MAX_W: i32 = 220;
+const BASE_NEW_TAB_W: i32 = 30;
+const BASE_OMNIBOX_H: i32 = 28;
+const BASE_NAV_BTN_W: i32 = 30;
+const BASE_PRIV_BTN_W: i32 = 64;
+
+fn scale_dpi(logical: i32, dpi: u32) -> i32 {
+    if dpi == 0 {
+        logical
+    } else {
+        ((logical as i64 * dpi as i64) + 48) as i32 / 96
+    }
+}
+
+fn make_lparam_u16(low: u16, high: u16) -> LPARAM {
+    LPARAM(((low as u32) | ((high as u32) << 16)) as isize)
+}
+
+fn loword(val: usize) -> u16 {
+    (val & 0xFFFF) as u16
+}
+
+fn hiword(val: usize) -> u16 {
+    ((val >> 16) & 0xFFFF) as u16
+}
+
+fn lparam_x(lparam: LPARAM) -> i32 {
+    (lparam.0 & 0xFFFF) as i16 as i32
+}
+
+fn lparam_y(lparam: LPARAM) -> i32 {
+    ((lparam.0 >> 16) & 0xFFFF) as i16 as i32
+}
+
+fn pt_in_rect(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+#[derive(Clone)]
+struct TabRect {
+    pill: RECT,
+    close: RECT,
+}
+
+struct TabStripLayout {
+    strip: RECT,
+    tabs: Vec<TabRect>,
+    new_tab_btn: RECT,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabHit {
+    None,
+    Tab(usize),
+    Close(usize),
+    NewTab,
+}
+
+fn compute_tab_layout(client_w: i32, dpi: u32, tab_count: usize) -> TabStripLayout {
+    let strip_h = scale_dpi(BASE_TAB_STRIP_H, dpi);
+    let pad_x = scale_dpi(8, dpi);
+    let pad_top = scale_dpi(5, dpi);
+    let gap = scale_dpi(4, dpi);
+    let new_w = scale_dpi(BASE_NEW_TAB_W, dpi);
+    let close_sz = scale_dpi(18, dpi);
+    let close_pad_r = scale_dpi(6, dpi);
+
+    let strip = RECT {
+        left: 0,
+        top: 0,
+        right: client_w.max(0),
+        bottom: strip_h,
+    };
+
+    let avail = (client_w - pad_x * 2 - new_w - gap).max(0);
+    let min_w = scale_dpi(BASE_TAB_MIN_W, dpi);
+    let max_w = scale_dpi(BASE_TAB_MAX_W, dpi);
+    let tab_w = if tab_count == 0 {
+        max_w
+    } else {
+        let total_gaps = gap * tab_count.saturating_sub(1) as i32;
+        let ideal = (avail - total_gaps) / tab_count as i32;
+        ideal.clamp(min_w.min((avail - total_gaps).max(32)), max_w)
+    };
+
+    let mut x = pad_x;
+    let mut tabs = Vec::with_capacity(tab_count);
+    for _ in 0..tab_count {
+        let pill = RECT {
+            left: x,
+            top: pad_top,
+            right: (x + tab_w).min(client_w - pad_x - new_w - gap).max(x),
+            bottom: strip_h,
+        };
+        let close_top = pad_top + ((strip_h - pad_top) - close_sz) / 2;
+        let close = RECT {
+            left: (pill.right - close_pad_r - close_sz).max(pill.left + 4),
+            top: close_top,
+            right: (pill.right - close_pad_r).max(pill.left + 4),
+            bottom: close_top + close_sz,
+        };
+        tabs.push(TabRect { pill, close });
+        x = pill.right + gap;
+    }
+
+    let btn_top = pad_top + ((strip_h - pad_top) - scale_dpi(24, dpi)) / 2;
+    let new_tab_btn = RECT {
+        left: x,
+        top: btn_top,
+        right: (x + new_w).min(client_w - 4).max(x),
+        bottom: btn_top + scale_dpi(24, dpi),
+    };
+
+    TabStripLayout {
+        strip,
+        tabs,
+        new_tab_btn,
+    }
+}
+
+fn hit_test_tab_strip(layout: &TabStripLayout, x: i32, y: i32) -> TabHit {
+    if !pt_in_rect(&layout.strip, x, y) {
+        return TabHit::None;
+    }
+    if pt_in_rect(&layout.new_tab_btn, x, y) {
+        return TabHit::NewTab;
+    }
+    for (idx, tr) in layout.tabs.iter().enumerate() {
+        if pt_in_rect(&tr.pill, x, y) {
+            if pt_in_rect(&tr.close, x, y) {
+                return TabHit::Close(idx);
+            }
+            return TabHit::Tab(idx);
+        }
+    }
+    TabHit::None
+}
+
+struct Controls {
+    btn_back: HWND,
+    btn_forward: HWND,
+    btn_reload: HWND,
+    btn_home: HWND,
+    omnibox: HWND,
+    btn_private: HWND,
+}
+
+struct GdiResources {
+    bg_brush: HBRUSH,
+    toolbar_brush: HBRUSH,
+    omnibox_brush: HBRUSH,
+    tab_font: HFONT,
+    ui_font: HFONT,
+    icon_font: HFONT,
+}
+
+impl GdiResources {
+    fn new(dpi: u32) -> Self {
+        let (tab_font, ui_font, icon_font) = create_fonts(dpi);
+        Self {
+            bg_brush: unsafe { CreateSolidBrush(COLOR_BG) },
+            toolbar_brush: unsafe { CreateSolidBrush(COLOR_TOOLBAR) },
+            omnibox_brush: unsafe { CreateSolidBrush(COLOR_OMNIBOX_BG) },
+            tab_font,
+            ui_font,
+            icon_font,
+        }
+    }
+
+    fn recreate_fonts(&mut self, dpi: u32) {
+        let (tab_font, ui_font, icon_font) = create_fonts(dpi);
+        unsafe {
+            if !self.tab_font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ::from(self.tab_font));
+            }
+            if !self.ui_font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ::from(self.ui_font));
+            }
+            if !self.icon_font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ::from(self.icon_font));
+            }
+        }
+        self.tab_font = tab_font;
+        self.ui_font = ui_font;
+        self.icon_font = icon_font;
+    }
+}
+
+impl Drop for GdiResources {
+    fn drop(&mut self) {
+        unsafe {
+            for obj in [
+                HGDIOBJ::from(self.bg_brush),
+                HGDIOBJ::from(self.toolbar_brush),
+                HGDIOBJ::from(self.omnibox_brush),
+                HGDIOBJ::from(self.tab_font),
+                HGDIOBJ::from(self.ui_font),
+                HGDIOBJ::from(self.icon_font),
+            ] {
+                if !obj.is_invalid() {
+                    let _ = DeleteObject(obj);
+                }
+            }
+        }
+    }
+}
+
+fn create_fonts(dpi: u32) -> (HFONT, HFONT, HFONT) {
+    let face = wide_null("Segoe UI");
+    let make = |logical_px: i32, weight: u32| -> HFONT {
+        unsafe {
+            CreateFontW(
+                -scale_dpi(logical_px, dpi),
+                0,
+                0,
+                0,
+                weight as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                PCWSTR::from_raw(face.as_ptr()),
+            )
+        }
+    };
+    (
+        make(12, FW_NORMAL.0),
+        make(13, FW_NORMAL.0),
+        make(15, FW_MEDIUM.0),
+    )
+}
+
+pub struct AppWindow {
+    pub hwnd: HWND,
+    pub shared_state: Arc<RwLock<SharedShieldState>>,
+    environment: RefCell<Option<ICoreWebView2Environment>>,
+    tabs: RefCell<Vec<TabWebView>>,
+    active_index: Cell<usize>,
+    next_tab_id: Cell<u64>,
+    controls: RefCell<Option<Controls>>,
+    gdi: RefCell<GdiResources>,
+    dpi: Cell<u32>,
+    omnibox_rect: Cell<RECT>,
+    omnibox_focused: Cell<bool>,
+    hover_hit: Cell<TabHit>,
+    tracking_mouse: Cell<bool>,
+    pending_new_windows: Rc<RefCell<VecDeque<(String, bool)>>>,
+    smoke_timer_active: Cell<bool>,
+    destroyed: Cell<bool>,
+}
+
+impl AppWindow {
+    /// Registers the window class and creates the main browser window (initially hidden).
+    pub fn create(shared_state: Arc<RwLock<SharedShieldState>>) -> Result<Rc<Self>, String> {
+        let hmodule = unsafe { GetModuleHandleW(None) }.map_err(|e| {
+            format!("GetModuleHandleW failed: {} (0x{:08X})", e.message(), e.code().0 as u32)
+        })?;
+        let hinstance = HINSTANCE::from(hmodule);
+        let class_name_w = wide_null(WINDOW_CLASS_NAME);
+        let title_w = wide_null("ShieldSurf");
+        let bg_brush = unsafe { CreateSolidBrush(COLOR_BG) };
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(main_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: Default::default(),
+            hCursor: cursor,
+            hbrBackground: bg_brush,
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: PCWSTR::from_raw(class_name_w.as_ptr()),
+            hIconSm: Default::default(),
+        };
+        let atom = unsafe { RegisterClassExW(&wc) };
+        if atom == 0 {
+            unsafe {
+                if !bg_brush.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ::from(bg_brush));
+                }
+            }
+            let err = windows::core::Error::from_win32();
+            // 1410 = ERROR_CLASS_ALREADY_EXISTS
+            if err.code().0 as u32 != 0x8007_0582 {
+                return Err(format!("RegisterClassExW failed: {}", err.message()));
+            }
+        }
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR::from_raw(class_name_w.as_ptr()),
+                PCWSTR::from_raw(title_w.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                1220,
+                800,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(|e| {
+            format!("CreateWindowExW failed: {} (0x{:08X})", e.message(), e.code().0 as u32)
+        })?;
+
+        // Enable dark title bar (Windows 10 2004+ / Windows 11).
+        let dark_mode: i32 = 1;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark_mode as *const i32).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            );
+        }
+
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        let initial_w = scale_dpi(1200, dpi);
+        let initial_h = scale_dpi(780, dpi);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                initial_w,
+                initial_h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE,
+            );
+        }
+
+        let app = Rc::new(Self {
+            hwnd,
+            shared_state,
+            environment: RefCell::new(None),
+            tabs: RefCell::new(Vec::new()),
+            active_index: Cell::new(0),
+            next_tab_id: Cell::new(1),
+            controls: RefCell::new(None),
+            gdi: RefCell::new(GdiResources::new(dpi)),
+            dpi: Cell::new(dpi),
+            omnibox_rect: Cell::new(RECT::default()),
+            omnibox_focused: Cell::new(false),
+            hover_hit: Cell::new(TabHit::None),
+            tracking_mouse: Cell::new(false),
+            pending_new_windows: Rc::new(RefCell::new(VecDeque::new())),
+            smoke_timer_active: Cell::new(false),
+            destroyed: Cell::new(false),
+        });
+
+        let raw_ptr = Rc::into_raw(Rc::clone(&app)) as isize;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr);
+        }
+
+        app.create_child_controls(hinstance)?;
+        app.apply_fonts();
+        app.layout_chrome();
+        Ok(app)
+    }
+
+    fn create_child_controls(&self, hinstance: HINSTANCE) -> Result<(), String> {
+        let btn_class = wide_null("BUTTON");
+        let edit_class = wide_null("EDIT");
+        let base_btn_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32);
+
+        let make_btn = |label: &str, id: u16| -> Result<HWND, String> {
+            let text_w = wide_null(label);
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR::from_raw(btn_class.as_ptr()),
+                    PCWSTR::from_raw(text_w.as_ptr()),
+                    base_btn_style,
+                    0,
+                    0,
+                    10,
+                    10,
+                    Some(self.hwnd),
+                    Some(HMENU(id as usize as *mut c_void)),
+                    Some(hinstance),
+                    None,
+                )
+            }
+            .map_err(|e| format!("Failed to create toolbar button '{label}': {}", e.message()))
+        };
+
+        let btn_back = make_btn("<", ID_BTN_BACK)?;
+        let btn_forward = make_btn(">", ID_BTN_FORWARD)?;
+        let btn_reload = make_btn("↻", ID_BTN_RELOAD)?;
+        let btn_home = make_btn("⌂", ID_BTN_HOME)?;
+        let btn_private = make_btn("Private", ID_BTN_PRIVATE)?;
+
+        let empty_w = wide_null("");
+        let omnibox = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR::from_raw(edit_class.as_ptr()),
+                PCWSTR::from_raw(empty_w.as_ptr()),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | WINDOW_STYLE((ES_AUTOHSCROLL | ES_LEFT) as u32),
+                0,
+                0,
+                100,
+                24,
+                Some(self.hwnd),
+                Some(HMENU(ID_OMNIBOX as usize as *mut c_void)),
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(|e| format!("Failed to create omnibox control: {}", e.message()))?;
+
+        let cue = wide_null("Search or enter URL");
+        unsafe {
+            let _ = SendMessageW(
+                omnibox,
+                EM_SETCUEBANNER,
+                Some(WPARAM(1)),
+                Some(LPARAM(cue.as_ptr() as isize)),
+            );
+            let _ = SendMessageW(
+                omnibox,
+                EM_SETMARGINS,
+                Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)),
+                Some(make_lparam_u16(6, 6)),
+            );
+            let _ = SetWindowSubclass(
+                omnibox,
+                Some(omnibox_subclass_proc),
+                OMNIBOX_SUBCLASS_ID,
+                self.hwnd.0 as usize,
+            );
+        }
+
+        *self.controls.borrow_mut() = Some(Controls {
+            btn_back,
+            btn_forward,
+            btn_reload,
+            btn_home,
+            omnibox,
+            btn_private,
+        });
+        Ok(())
+    }
+
+    fn apply_fonts(&self) {
+        let gdi = self.gdi.borrow();
+        if let Some(ctrl) = self.controls.borrow().as_ref() {
+            let ui_lp = Some(LPARAM(1));
+            unsafe {
+                let _ = SendMessageW(
+                    ctrl.btn_back,
+                    WM_SETFONT,
+                    Some(WPARAM(gdi.icon_font.0 as usize)),
+                    ui_lp,
+                );
+                let _ = SendMessageW(
+                    ctrl.btn_forward,
+                    WM_SETFONT,
+                    Some(WPARAM(gdi.icon_font.0 as usize)),
+                    ui_lp,
+                );
+                let _ = SendMessageW(
+                    ctrl.btn_reload,
+                    WM_SETFONT,
+                    Some(WPARAM(gdi.icon_font.0 as usize)),
+                    ui_lp,
+                );
+                let _ = SendMessageW(
+                    ctrl.btn_home,
+                    WM_SETFONT,
+                    Some(WPARAM(gdi.icon_font.0 as usize)),
+                    ui_lp,
+                );
+                let _ = SendMessageW(
+                    ctrl.omnibox,
+                    WM_SETFONT,
+                    Some(WPARAM(gdi.ui_font.0 as usize)),
+                    ui_lp,
+                );
+                let _ = SendMessageW(
+                    ctrl.btn_private,
+                    WM_SETFONT,
+                    Some(WPARAM(gdi.tab_font.0 as usize)),
+                    ui_lp,
+                );
+            }
+        }
+    }
+
+    pub fn set_environment(&self, env: ICoreWebView2Environment) {
+        *self.environment.borrow_mut() = Some(env);
+    }
+
+    pub fn show(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = UpdateWindow(self.hwnd);
+        }
+    }
+
+    pub fn start_smoke_timer(&self, secs: u64) {
+        let ms = secs.saturating_mul(1000).clamp(100, u32::MAX as u64) as u32;
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), SMOKE_TIMER_ID, ms, None);
+        }
+        self.smoke_timer_active.set(true);
+    }
+
+    fn content_rect(&self) -> RECT {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let dpi = self.dpi.get();
+        let top = scale_dpi(BASE_TAB_STRIP_H + BASE_TOOLBAR_H, dpi);
+        RECT {
+            left: 0,
+            top,
+            right: rc.right.max(0),
+            bottom: rc.bottom.max(top),
+        }
+    }
+
+    fn layout_chrome(&self) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let width = rc.right.max(0);
+        let dpi = self.dpi.get();
+        let strip_h = scale_dpi(BASE_TAB_STRIP_H, dpi);
+        let toolbar_h = scale_dpi(BASE_TOOLBAR_H, dpi);
+        let pad_x = scale_dpi(8, dpi);
+        let gap = scale_dpi(4, dpi);
+        let btn_w = scale_dpi(BASE_NAV_BTN_W, dpi);
+        let btn_h = scale_dpi(BASE_OMNIBOX_H, dpi);
+        let priv_w = scale_dpi(BASE_PRIV_BTN_W, dpi);
+        let row_y = strip_h + (toolbar_h - btn_h) / 2;
+
+        let mut x = pad_x;
+        let priv_x = (width - pad_x - priv_w).max(x + btn_w * 4 + gap * 4 + 40);
+        let omni_x = x + btn_w * 4 + gap * 4 + scale_dpi(4, dpi);
+        let omni_w = (priv_x - omni_x - scale_dpi(8, dpi)).max(40);
+        let omni_border_rect = RECT {
+            left: omni_x,
+            top: row_y,
+            right: omni_x + omni_w,
+            bottom: row_y + btn_h,
+        };
+        self.omnibox_rect.set(omni_border_rect);
+
+        if let Some(ctrl) = self.controls.borrow().as_ref() {
+            unsafe {
+                let _ = MoveWindow(ctrl.btn_back, x, row_y, btn_w, btn_h, true);
+                x += btn_w + gap;
+                let _ = MoveWindow(ctrl.btn_forward, x, row_y, btn_w, btn_h, true);
+                x += btn_w + gap;
+                let _ = MoveWindow(ctrl.btn_reload, x, row_y, btn_w, btn_h, true);
+                x += btn_w + gap;
+                let _ = MoveWindow(ctrl.btn_home, x, row_y, btn_w, btn_h, true);
+
+                // Inset EDIT slightly inside the painted rounded omnibox frame.
+                let edit_h = scale_dpi(20, dpi);
+                let edit_y = row_y + (btn_h - edit_h) / 2;
+                let inset_x = scale_dpi(6, dpi);
+                let _ = MoveWindow(
+                    ctrl.omnibox,
+                    omni_x + inset_x,
+                    edit_y,
+                    (omni_w - inset_x * 2).max(20),
+                    edit_h,
+                    true,
+                );
+                let _ = MoveWindow(ctrl.btn_private, priv_x, row_y, priv_w, btn_h, true);
+            }
+        }
+
+        let content = self.content_rect();
+        if let Some(tab) = self.tabs.borrow().get(self.active_index.get()) {
+            tab.set_bounds(content);
+        }
+    }
+
+    pub fn open_tab(&self, initial_url: &str, is_private: bool) -> Result<(), String> {
+        // Clone the environment handle without holding a RefCell borrow across wait_with_pump_w.
+        let env = self
+            .environment
+            .borrow()
+            .clone()
+            .ok_or_else(|| "WebView2 environment is not initialized.".to_string())?;
+
+        let tab_id = self.next_tab_id.get();
+        self.next_tab_id.set(tab_id + 1);
+        let bounds = self.content_rect();
+        let pending = Rc::clone(&self.pending_new_windows);
+
+        let new_tab = TabWebView::create(
+            tab_id,
+            self.hwnd,
+            &env,
+            initial_url,
+            is_private,
+            bounds,
+            pending,
+            &self.shared_state,
+        )?;
+
+        if self.destroyed.get() {
+            let mut doomed = new_tab;
+            doomed.close();
+            return Ok(());
+        }
+
+        let new_idx = {
+            let mut tabs = self.tabs.borrow_mut();
+            if let Some(prev) = tabs.get(self.active_index.get()) {
+                prev.set_visible(false);
+            }
+            tabs.push(new_tab);
+            tabs.len() - 1
+        };
+        self.active_index.set(new_idx);
+
+        if let Some(active) = self.tabs.borrow().get(new_idx) {
+            active.set_bounds(self.content_rect());
+            active.set_visible(true);
+            active.focus();
+        }
+        self.sync_chrome(true);
+        self.invalidate_chrome();
+        Ok(())
+    }
+
+    fn switch_to_tab(&self, idx: usize) {
+        let len = self.tabs.borrow().len();
+        if idx >= len || idx == self.active_index.get() {
+            return;
+        }
+        let bounds = self.content_rect();
+        {
+            let tabs = self.tabs.borrow();
+            if let Some(old) = tabs.get(self.active_index.get()) {
+                old.set_visible(false);
+            }
+            self.active_index.set(idx);
+            if let Some(new_tab) = tabs.get(idx) {
+                new_tab.set_bounds(bounds);
+                new_tab.set_visible(true);
+                new_tab.focus();
+            }
+        }
+        self.sync_chrome(true);
+        self.invalidate_chrome();
+    }
+
+    fn close_tab(&self, idx: usize) {
+        let mut removed = {
+            let mut tabs = self.tabs.borrow_mut();
+            if idx >= tabs.len() {
+                return;
+            }
+            tabs.remove(idx)
+        };
+        removed.close();
+
+        let remaining = self.tabs.borrow().len();
+        if remaining == 0 {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            return;
+        }
+
+        let old_active = self.active_index.get();
+        let next_active = if old_active >= remaining {
+            remaining - 1
+        } else if idx < old_active {
+            old_active - 1
+        } else {
+            old_active
+        };
+        self.active_index.set(next_active);
+
+        let bounds = self.content_rect();
+        if let Some(active) = self.tabs.borrow().get(next_active) {
+            active.set_bounds(bounds);
+            active.set_visible(true);
+            active.focus();
+        }
+        self.sync_chrome(true);
+        self.invalidate_chrome();
+    }
+
+    fn active_is_private(&self) -> bool {
+        self.tabs
+            .borrow()
+            .get(self.active_index.get())
+            .map(|t| t.is_private)
+            .unwrap_or(false)
+    }
+
+    fn sync_chrome(&self, force_omnibox: bool) {
+        let info = self.tabs.borrow().get(self.active_index.get()).map(|t| {
+            (
+                t.url(),
+                t.title(),
+                t.is_private,
+                t.can_go_back(),
+                t.can_go_forward(),
+            )
+        });
+
+        let Some((url, title, is_private, can_back, can_fwd)) = info else {
+            return;
+        };
+
+        let win_title = if is_private {
+            if title.is_empty() {
+                "Private — ShieldSurf".to_string()
+            } else {
+                format!("{title} — Private — ShieldSurf")
+            }
+        } else if title.is_empty() {
+            "ShieldSurf".to_string()
+        } else {
+            format!("{title} — ShieldSurf")
+        };
+        let win_title_w = wide_null(&win_title);
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, PCWSTR::from_raw(win_title_w.as_ptr()));
+        }
+
+        if let Some(ctrl) = self.controls.borrow().as_ref() {
+            unsafe {
+                let _ = EnableWindow(ctrl.btn_back, can_back);
+                let _ = EnableWindow(ctrl.btn_forward, can_fwd);
+                let _ = InvalidateRect(Some(ctrl.btn_back), None, false);
+                let _ = InvalidateRect(Some(ctrl.btn_forward), None, false);
+                let _ = InvalidateRect(Some(ctrl.btn_private), None, false);
+            }
+
+            let should_update_text = force_omnibox || !self.omnibox_focused.get();
+            if should_update_text {
+                let url_w = wide_null(&url);
+                unsafe {
+                    let _ = SetWindowTextW(ctrl.omnibox, PCWSTR::from_raw(url_w.as_ptr()));
+                }
+            }
+        }
+        self.invalidate_chrome();
+    }
+
+    fn invalidate_chrome(&self) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let chrome_rect = RECT {
+            left: 0,
+            top: 0,
+            right: rc.right,
+            bottom: scale_dpi(BASE_TAB_STRIP_H + BASE_TOOLBAR_H, self.dpi.get()),
+        };
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), Some(&chrome_rect), false);
+        }
+    }
+
+    fn focus_omnibox(&self) {
+        if let Some(ctrl) = self.controls.borrow().as_ref() {
+            unsafe {
+                let _ = SetFocus(Some(ctrl.omnibox));
+                let _ = SendMessageW(
+                    ctrl.omnibox,
+                    EM_SETSEL,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(-1isize)),
+                );
+            }
+        }
+    }
+
+    fn restore_omnibox_from_active_tab(&self) {
+        let url = self
+            .tabs
+            .borrow()
+            .get(self.active_index.get())
+            .map(|t| t.url())
+            .unwrap_or_default();
+        if let Some(ctrl) = self.controls.borrow().as_ref() {
+            let url_w = wide_null(&url);
+            unsafe {
+                let _ = SetWindowTextW(ctrl.omnibox, PCWSTR::from_raw(url_w.as_ptr()));
+            }
+        }
+        if let Some(tab) = self.tabs.borrow().get(self.active_index.get()) {
+            tab.focus();
+        }
+    }
+
+    fn submit_omnibox(&self) {
+        let text = if let Some(ctrl) = self.controls.borrow().as_ref() {
+            read_window_text(ctrl.omnibox)
+        } else {
+            return;
+        };
+        let is_private = self.active_is_private();
+        let engine = self
+            .shared_state
+            .read()
+            .map(|g| g.config.search_engine_for(is_private))
+            .unwrap_or_default();
+        let resolved = crate::privacy::resolve_omnibox_input(&text, engine);
+
+        if let Some(tab) = self.tabs.borrow().get(self.active_index.get()) {
+            tab.navigate(&resolved, &self.shared_state);
+            tab.focus();
+        }
+        self.sync_chrome(true);
+    }
+
+    fn handle_shortcut(&self, action: ShortcutAction) {
+        match action {
+            ShortcutAction::NewTab => {
+                if let Err(err) = self.open_tab("shield://home", false) {
+                    show_message_box(Some(self.hwnd), "Failed to Open Tab", &err, true);
+                }
+            }
+            ShortcutAction::NewPrivateTab => {
+                if let Err(err) = self.open_tab("shield://home", true) {
+                    show_message_box(Some(self.hwnd), "Failed to Open Private Tab", &err, true);
+                }
+            }
+            ShortcutAction::CloseTab => {
+                self.close_tab(self.active_index.get());
+            }
+            ShortcutAction::FocusOmnibox => {
+                self.focus_omnibox();
+            }
+            ShortcutAction::Reload => {
+                if let Some(tab) = self.tabs.borrow().get(self.active_index.get()) {
+                    tab.reload(&self.shared_state);
+                }
+            }
+        }
+    }
+
+    fn drain_pending_new_windows(&self) {
+        let items: Vec<(String, bool)> = self.pending_new_windows.borrow_mut().drain(..).collect();
+        for (url, is_private) in items {
+            if let Err(err) = self.open_tab(&url, is_private) {
+                show_message_box(Some(self.hwnd), "Failed to Open Link in Tab", &err, true);
+            }
+        }
+    }
+
+    fn emit_smoke_result_and_exit(&self) {
+        if self.smoke_timer_active.replace(false) {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), SMOKE_TIMER_ID);
+            }
+        }
+        let (blocked, rules) = match self.shared_state.read() {
+            Ok(guard) => (
+                guard.total_blocked.load(Ordering::Relaxed),
+                guard.engine.active_rules_count,
+            ),
+            Err(_) => (0, 0),
+        };
+        let (pid, url, title) = self
+            .tabs
+            .borrow()
+            .get(self.active_index.get())
+            .map(|t| {
+                (
+                    t.browser_process_id.unwrap_or(0),
+                    t.url(),
+                    t.title().replace(['\r', '\n'], " "),
+                )
+            })
+            .unwrap_or_else(|| (0, String::new(), String::new()));
+
+        println!(
+            "SMOKE_RESULT total_mb=0.0 main_mb=0.0 webkit_mb=0.0 webkit_procs=0 blocked={blocked} rules={rules} webview2_pid={pid} url={url} title={title}"
+        );
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+
+    fn paint(&self, hdc: HDC) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let width = rc.right.max(1);
+        let dpi = self.dpi.get();
+        let strip_h = scale_dpi(BASE_TAB_STRIP_H, dpi);
+        let toolbar_h = scale_dpi(BASE_TOOLBAR_H, dpi);
+        let chrome_h = (strip_h + toolbar_h).min(rc.bottom.max(1));
+
+        // Double-buffered GDI paint for the chrome region only (WebView2 owns below).
+        unsafe {
+            let mem_dc = CreateCompatibleDC(Some(hdc));
+            let bmp = CreateCompatibleBitmap(hdc, width, chrome_h);
+            let old_bmp = SelectObject(mem_dc, HGDIOBJ::from(bmp));
+
+            let gdi = self.gdi.borrow();
+            let strip_rect = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: strip_h,
+            };
+            FillRect(mem_dc, &strip_rect, gdi.bg_brush);
+
+            let toolbar_rect = RECT {
+                left: 0,
+                top: strip_h,
+                right: width,
+                bottom: chrome_h,
+            };
+            FillRect(mem_dc, &toolbar_rect, gdi.toolbar_brush);
+
+            // Bottom hairline divider between toolbar and WebView2 content.
+            let divider = RECT {
+                left: 0,
+                top: (chrome_h - 1).max(0),
+                right: width,
+                bottom: chrome_h,
+            };
+            let border_brush = CreateSolidBrush(COLOR_BORDER);
+            FillRect(mem_dc, &divider, border_brush);
+
+            // Draw tab pills.
+            let tabs_snapshot: Vec<(String, bool, bool, bool)> = self
+                .tabs
+                .borrow()
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.title(), t.is_private, t.is_loading(), i == self.active_index.get()))
+                .collect();
+            let layout = compute_tab_layout(width, dpi, tabs_snapshot.len());
+            let hover = self.hover_hit.get();
+            let old_font = SelectObject(mem_dc, HGDIOBJ::from(gdi.tab_font));
+            SetBkMode(mem_dc, TRANSPARENT);
+
+            for (idx, (title, is_private, is_loading, is_active)) in
+                tabs_snapshot.into_iter().enumerate()
+            {
+                let tr = &layout.tabs[idx];
+                let is_hovered = matches!(hover, TabHit::Tab(h) | TabHit::Close(h) if h == idx);
+                let fill_color = match (is_private, is_active, is_hovered) {
+                    (true, true, _) => COLOR_TAB_PRIVATE_ACTIVE,
+                    (true, false, true) => COLOR_TAB_PRIVATE_HOVER,
+                    (true, false, false) => COLOR_TAB_PRIVATE_INACTIVE,
+                    (false, true, _) => COLOR_TAB_ACTIVE,
+                    (false, false, true) => COLOR_TAB_HOVER,
+                    (false, false, false) => COLOR_TAB_INACTIVE,
+                };
+
+                let pill_brush = CreateSolidBrush(fill_color);
+                FillRect(mem_dc, &tr.pill, pill_brush);
+                let _ = DeleteObject(HGDIOBJ::from(pill_brush));
+
+                // Top accent bar on active tab (purple for private, teal for normal).
+                if is_active {
+                    let accent = if is_private {
+                        COLOR_ACCENT_PRIVATE
+                    } else {
+                        COLOR_ACCENT_NORMAL
+                    };
+                    let accent_brush = CreateSolidBrush(accent);
+                    let accent_rect = RECT {
+                        left: tr.pill.left,
+                        top: tr.pill.top,
+                        right: tr.pill.right,
+                        bottom: tr.pill.top + scale_dpi(2, dpi).max(2),
+                    };
+                    FillRect(mem_dc, &accent_rect, accent_brush);
+                    let _ = DeleteObject(HGDIOBJ::from(accent_brush));
+                }
+
+                // Subtle left status dot (purple for private tabs, teal while loading).
+                let mut text_left = tr.pill.left + scale_dpi(10, dpi);
+                if is_private || is_loading {
+                    let dot_sz = scale_dpi(6, dpi).max(5);
+                    let dot_y = tr.pill.top + (tr.pill.bottom - tr.pill.top - dot_sz) / 2;
+                    let dot_rect = RECT {
+                        left: text_left,
+                        top: dot_y,
+                        right: text_left + dot_sz,
+                        bottom: dot_y + dot_sz,
+                    };
+                    let dot_color = if is_private {
+                        COLOR_ACCENT_PRIVATE
+                    } else {
+                        COLOR_ACCENT_NORMAL
+                    };
+                    let dot_brush = CreateSolidBrush(dot_color);
+                    FillRect(mem_dc, &dot_rect, dot_brush);
+                    let _ = DeleteObject(HGDIOBJ::from(dot_brush));
+                    text_left += dot_sz + scale_dpi(6, dpi);
+                }
+
+                let mut text_rect = RECT {
+                    left: text_left,
+                    top: tr.pill.top,
+                    right: (tr.close.left - scale_dpi(4, dpi)).max(text_left),
+                    bottom: tr.pill.bottom,
+                };
+                SetTextColor(mem_dc, if is_active { COLOR_TEXT } else { COLOR_TEXT_MUTED });
+                let mut title_u16: Vec<u16> = title.encode_utf16().collect();
+                if !title_u16.is_empty() {
+                    DrawTextW(
+                        mem_dc,
+                        &mut title_u16,
+                        &mut text_rect,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                }
+
+                // Close '×' button.
+                let close_hovered = hover == TabHit::Close(idx);
+                if close_hovered {
+                    let close_brush = CreateSolidBrush(COLOR_CLOSE_HOVER);
+                    FillRect(mem_dc, &tr.close, close_brush);
+                    let _ = DeleteObject(HGDIOBJ::from(close_brush));
+                }
+                let mut close_rect = tr.close;
+                SetTextColor(
+                    mem_dc,
+                    if close_hovered { COLOR_TEXT } else { COLOR_TEXT_MUTED },
+                );
+                let mut close_u16: Vec<u16> = "×".encode_utf16().collect();
+                DrawTextW(
+                    mem_dc,
+                    &mut close_u16,
+                    &mut close_rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            // '+' New Tab button.
+            let plus_hovered = hover == TabHit::NewTab;
+            if plus_hovered {
+                let plus_brush = CreateSolidBrush(COLOR_BTN_HOVER);
+                FillRect(mem_dc, &layout.new_tab_btn, plus_brush);
+                let _ = DeleteObject(HGDIOBJ::from(plus_brush));
+            }
+            let _ = SelectObject(mem_dc, HGDIOBJ::from(gdi.icon_font));
+            SetTextColor(
+                mem_dc,
+                if plus_hovered { COLOR_TEXT } else { COLOR_TEXT_MUTED },
+            );
+            let mut plus_rect = layout.new_tab_btn;
+            let mut plus_u16: Vec<u16> = "+".encode_utf16().collect();
+            DrawTextW(
+                mem_dc,
+                &mut plus_u16,
+                &mut plus_rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            // Omnibox rounded dark container + focus ring.
+            let omni = self.omnibox_rect.get();
+            let focus_color = if self.omnibox_focused.get() {
+                if self.active_is_private() {
+                    COLOR_ACCENT_PRIVATE
+                } else {
+                    COLOR_ACCENT_NORMAL
+                }
+            } else {
+                COLOR_OMNIBOX_BORDER
+            };
+            let pen = CreatePen(PS_SOLID, 1, focus_color);
+            let old_pen = SelectObject(mem_dc, HGDIOBJ::from(pen));
+            let old_brush = SelectObject(mem_dc, HGDIOBJ::from(gdi.omnibox_brush));
+            let radius = scale_dpi(8, dpi);
+            let _ = RoundRect(
+                mem_dc,
+                omni.left,
+                omni.top,
+                omni.right,
+                omni.bottom,
+                radius,
+                radius,
+            );
+            let _ = SelectObject(mem_dc, old_brush);
+            let _ = SelectObject(mem_dc, old_pen);
+            let _ = DeleteObject(HGDIOBJ::from(pen));
+
+            let _ = SelectObject(mem_dc, old_font);
+            let _ = DeleteObject(HGDIOBJ::from(border_brush));
+
+            let _ = BitBlt(hdc, 0, 0, width, chrome_h, Some(mem_dc), 0, 0, SRCCOPY);
+            let _ = SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(HGDIOBJ::from(bmp));
+            let _ = DeleteDC(mem_dc);
+        }
+    }
+
+    fn draw_owner_button(&self, dis: &DRAWITEMSTRUCT) {
+        let is_private_btn = dis.CtlID == ID_BTN_PRIVATE as u32;
+        let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+        let disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
+        let dpi = self.dpi.get();
+
+        let bg = if selected {
+            COLOR_BTN_PRESSED
+        } else if is_private_btn {
+            COLOR_PRIVATE_BTN_BG
+        } else {
+            COLOR_TOOLBAR
+        };
+        let border = if is_private_btn {
+            COLOR_ACCENT_PRIVATE
+        } else if selected {
+            COLOR_OMNIBOX_BORDER
+        } else {
+            COLOR_TOOLBAR
+        };
+        let fg = if disabled {
+            COLOR_TEXT_DISABLED
+        } else if is_private_btn {
+            rgb(0xd8, 0xb4, 0xfe)
+        } else {
+            COLOR_TEXT
+        };
+
+        let label = read_window_text(dis.hwndItem);
+        unsafe {
+            let bg_brush = CreateSolidBrush(bg);
+            let pen = CreatePen(PS_SOLID, 1, border);
+            let outer_brush = self.gdi.borrow().toolbar_brush;
+            FillRect(dis.hDC, &dis.rcItem, outer_brush);
+
+            let old_pen = SelectObject(dis.hDC, HGDIOBJ::from(pen));
+            let old_brush = SelectObject(dis.hDC, HGDIOBJ::from(bg_brush));
+            let radius = scale_dpi(6, dpi);
+            let _ = RoundRect(
+                dis.hDC,
+                dis.rcItem.left,
+                dis.rcItem.top,
+                dis.rcItem.right,
+                dis.rcItem.bottom,
+                radius,
+                radius,
+            );
+            let _ = SelectObject(dis.hDC, old_brush);
+            let _ = SelectObject(dis.hDC, old_pen);
+            let _ = DeleteObject(HGDIOBJ::from(pen));
+            let _ = DeleteObject(HGDIOBJ::from(bg_brush));
+
+            let gdi = self.gdi.borrow();
+            let font = if is_private_btn {
+                gdi.tab_font
+            } else {
+                gdi.icon_font
+            };
+            let old_font = SelectObject(dis.hDC, HGDIOBJ::from(font));
+            SetBkMode(dis.hDC, TRANSPARENT);
+            SetTextColor(dis.hDC, fg);
+            let mut rect = dis.rcItem;
+            let mut text_u16: Vec<u16> = label.encode_utf16().collect();
+            if !text_u16.is_empty() {
+                DrawTextW(
+                    dis.hDC,
+                    &mut text_u16,
+                    &mut rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+            let _ = SelectObject(dis.hDC, old_font);
+        }
+    }
+
+    fn handle_mouse_move(&self, x: i32, y: i32) {
+        if !self.tracking_mouse.get() {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                self.tracking_mouse.set(true);
+            }
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let layout = compute_tab_layout(rc.right, self.dpi.get(), self.tabs.borrow().len());
+        let hit = hit_test_tab_strip(&layout, x, y);
+        if hit != self.hover_hit.get() {
+            self.hover_hit.set(hit);
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), Some(&layout.strip), false);
+            }
+        }
+    }
+
+    fn handle_left_click(&self, x: i32, y: i32) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let layout = compute_tab_layout(rc.right, self.dpi.get(), self.tabs.borrow().len());
+        match hit_test_tab_strip(&layout, x, y) {
+            TabHit::NewTab => {
+                if let Err(err) = self.open_tab("shield://home", false) {
+                    show_message_box(Some(self.hwnd), "Failed to Open Tab", &err, true);
+                }
+            }
+            TabHit::Tab(idx) => self.switch_to_tab(idx),
+            TabHit::Close(idx) => self.close_tab(idx),
+            TabHit::None => {}
+        }
+    }
+
+    fn handle_middle_click(&self, x: i32, y: i32) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let layout = compute_tab_layout(rc.right, self.dpi.get(), self.tabs.borrow().len());
+        if let TabHit::Tab(idx) | TabHit::Close(idx) = hit_test_tab_strip(&layout, x, y) {
+            self.close_tab(idx);
+        }
+    }
+
+    fn handle_dpi_changed(&self, new_dpi: u32, suggested_rect: *const RECT) {
+        let dpi = new_dpi.max(96);
+        self.dpi.set(dpi);
+        self.gdi.borrow_mut().recreate_fonts(dpi);
+        self.apply_fonts();
+        if !suggested_rect.is_null() {
+            let r = unsafe { *suggested_rect };
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        self.layout_chrome();
+        self.invalidate_chrome();
+    }
+
+    fn on_destroy(&self) {
+        self.destroyed.set(true);
+        if self.smoke_timer_active.replace(false) {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), SMOKE_TIMER_ID);
+            }
+        }
+        let mut tabs: Vec<TabWebView> = self.tabs.borrow_mut().drain(..).collect();
+        for tab in &mut tabs {
+            tab.close();
+        }
+        *self.environment.borrow_mut() = None;
+        unsafe { PostQuitMessage(0) };
+    }
+
+    /// Runs the standard Win32 message loop with global shortcut dispatch.
+    pub fn run_message_loop(&self) {
+        let mut msg = MSG::default();
+        loop {
+            let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if res.0 <= 0 {
+                break;
+            }
+
+            if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
+                let ctrl = is_key_down(VK_CONTROL.0 as i32);
+                let shift = is_key_down(VK_SHIFT.0 as i32);
+                if let Some(action) = ShortcutAction::match_key(msg.wParam.0 as u16, ctrl, shift) {
+                    self.handle_shortcut(action);
+                    continue;
+                }
+            }
+
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+fn read_window_text(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+unsafe extern "system" fn omnibox_subclass_proc(
+    hwnd: HWND,
+    umsg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid_subclass: usize,
+    dw_ref_data: usize,
+) -> LRESULT {
+    let main_hwnd = HWND(dw_ref_data as *mut c_void);
+    match umsg {
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let ctrl = is_key_down(VK_CONTROL.0 as i32);
+            let shift = is_key_down(VK_SHIFT.0 as i32);
+            if vk == VK_RETURN.0 && !ctrl && !shift {
+                let _ = PostMessageW(Some(main_hwnd), WM_APP_SHORTCUT, WPARAM(100), LPARAM(0));
+                return LRESULT(0);
+            }
+            if vk == VK_ESCAPE.0 {
+                let _ = PostMessageW(Some(main_hwnd), WM_APP_SHORTCUT, WPARAM(101), LPARAM(0));
+                return LRESULT(0);
+            }
+            if let Some(action) = ShortcutAction::match_key(vk, ctrl, shift) {
+                let _ = PostMessageW(
+                    Some(main_hwnd),
+                    WM_APP_SHORTCUT,
+                    WPARAM(action as usize),
+                    LPARAM(0),
+                );
+                return LRESULT(0);
+            }
+        }
+        WM_CHAR => {
+            // Suppress system beep when pressing Enter or Escape in a single-line EDIT control.
+            if wparam.0 == '\r' as usize || wparam.0 == '\n' as usize || wparam.0 == 27 {
+                return LRESULT(0);
+            }
+        }
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(hwnd, Some(omnibox_subclass_proc), OMNIBOX_SUBCLASS_ID);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, umsg, wparam, lparam)
+}
+
+unsafe extern "system" fn main_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if ptr == 0 {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let app = &*(ptr as *const AppWindow);
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            app.paint(hdc);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            app.layout_chrome();
+            app.invalidate_chrome();
+            LRESULT(0)
+        }
+        WM_MOVE => {
+            if let Some(tab) = app.tabs.borrow().get(app.active_index.get()) {
+                tab.notify_parent_window_position_changed();
+            }
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            // Keep keyboard focus on the omnibox if the user was editing it, otherwise WebView2.
+            let focused = GetFocus();
+            let omni_hwnd = app.controls.borrow().as_ref().map(|c| c.omnibox);
+            if Some(focused) != omni_hwnd {
+                if let Some(tab) = app.tabs.borrow().get(app.active_index.get()) {
+                    tab.focus();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = lparam.0 as *mut MINMAXINFO;
+            if !mmi.is_null() {
+                let dpi = app.dpi.get();
+                (*mmi).ptMinTrackSize = POINT {
+                    x: scale_dpi(520, dpi),
+                    y: scale_dpi(380, dpi),
+                };
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = hiword(wparam.0) as u32;
+            let rect = lparam.0 as *const RECT;
+            app.handle_dpi_changed(new_dpi, rect);
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            SetTextColor(hdc, COLOR_TEXT);
+            SetBkColor(hdc, COLOR_OMNIBOX_BG);
+            LRESULT(app.gdi.borrow().omnibox_brush.0 as isize)
+        }
+        WM_CTLCOLORBTN => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            SetBkColor(hdc, COLOR_TOOLBAR);
+            LRESULT(app.gdi.borrow().toolbar_brush.0 as isize)
+        }
+        WM_DRAWITEM => {
+            let dis = lparam.0 as *const DRAWITEMSTRUCT;
+            if !dis.is_null() && (*dis).CtlType == ODT_BUTTON {
+                app.draw_owner_button(&*dis);
+                return LRESULT(BOOL(1).0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND => {
+            let id = loword(wparam.0);
+            let code = hiword(wparam.0) as u32;
+            match (id, code) {
+                (ID_BTN_BACK, BN_CLICKED) => {
+                    if let Some(tab) = app.tabs.borrow().get(app.active_index.get()) {
+                        tab.go_back(&app.shared_state);
+                    }
+                    app.sync_chrome(true);
+                }
+                (ID_BTN_FORWARD, BN_CLICKED) => {
+                    if let Some(tab) = app.tabs.borrow().get(app.active_index.get()) {
+                        tab.go_forward(&app.shared_state);
+                    }
+                    app.sync_chrome(true);
+                }
+                (ID_BTN_RELOAD, BN_CLICKED) => {
+                    if let Some(tab) = app.tabs.borrow().get(app.active_index.get()) {
+                        tab.reload(&app.shared_state);
+                    }
+                }
+                (ID_BTN_HOME, BN_CLICKED) => {
+                    if let Some(tab) = app.tabs.borrow().get(app.active_index.get()) {
+                        tab.navigate("shield://home", &app.shared_state);
+                        tab.focus();
+                    }
+                    app.sync_chrome(true);
+                }
+                (ID_BTN_PRIVATE, BN_CLICKED) => {
+                    if let Err(err) = app.open_tab("shield://home", true) {
+                        show_message_box(Some(hwnd), "Failed to Open Private Tab", &err, true);
+                    }
+                }
+                (ID_OMNIBOX, EN_SETFOCUS) => {
+                    app.omnibox_focused.set(true);
+                    app.invalidate_chrome();
+                }
+                (ID_OMNIBOX, EN_KILLFOCUS) => {
+                    app.omnibox_focused.set(false);
+                    app.invalidate_chrome();
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            app.handle_mouse_move(lparam_x(lparam), lparam_y(lparam));
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            app.tracking_mouse.set(false);
+            if app.hover_hit.get() != TabHit::None {
+                app.hover_hit.set(TabHit::None);
+                app.invalidate_chrome();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            app.handle_left_click(lparam_x(lparam), lparam_y(lparam));
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            app.handle_middle_click(lparam_x(lparam), lparam_y(lparam));
+            LRESULT(0)
+        }
+        WM_APP_SYNC_CHROME => {
+            app.sync_chrome(false);
+            LRESULT(0)
+        }
+        WM_APP_NEW_WINDOW => {
+            app.drain_pending_new_windows();
+            LRESULT(0)
+        }
+        WM_APP_SHORTCUT => {
+            match wparam.0 {
+                100 => app.submit_omnibox(),
+                101 => app.restore_omnibox_from_active_tab(),
+                other => {
+                    if let Some(action) = ShortcutAction::from_wparam(other) {
+                        app.handle_shortcut(action);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == SMOKE_TIMER_ID {
+                app.emit_smoke_result_and_exit();
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DESTROY => {
+            app.on_destroy();
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Rc::from_raw(ptr as *const AppWindow));
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
