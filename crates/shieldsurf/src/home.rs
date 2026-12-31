@@ -2,8 +2,8 @@ use crate::ipc::SharedShieldState;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
-pub fn render_home_html(state: &Arc<RwLock<SharedShieldState>>) -> String {
-    let (total_blocked, bookmarks_html) = {
+pub fn render_home_html(state: &Arc<RwLock<SharedShieldState>>, is_private: bool) -> String {
+    let (total_blocked, bookmarks_html, search_action) = {
         let guard = state.read().unwrap();
         let blocked = guard.total_blocked.load(Ordering::Relaxed);
         let mut bm_html = String::new();
@@ -28,10 +28,14 @@ pub fn render_home_html(state: &Arc<RwLock<SharedShieldState>>) -> String {
                 </a>"##
             ));
         }
-        (blocked, bm_html)
+        let search_action = guard
+            .config
+            .search_engine_for(is_private)
+            .search_action_url();
+        (blocked, bm_html, search_action)
     };
 
-    // Brave Origin inspired NTP with pure invisible Brave Search submission
+    // Brave Origin inspired NTP with the configured personal search engine
     format!(
         r##"<!DOCTYPE html>
 <html lang="en">
@@ -183,7 +187,7 @@ pub fn render_home_html(state: &Arc<RwLock<SharedShieldState>>) -> String {
   <div class="center">
     <div class="shortcuts">{bookmarks_html}</div>
 
-    <form class="search-form" action="https://search.brave.com/search" method="GET">
+    <form class="search-form" action="{search_action}" method="GET">
       <div class="logo-dot">{logo_svg}</div>
       <input type="text" name="q" placeholder="Ask anything, find anything..." autofocus />
     </form>
@@ -206,6 +210,7 @@ pub fn render_home_html(state: &Arc<RwLock<SharedShieldState>>) -> String {
 </html>"##,
         total_blocked = total_blocked,
         bookmarks_html = bookmarks_html,
+        search_action = search_action,
         logo_svg = include_str!("../../../assets/shieldsurf.svg"),
     )
 }

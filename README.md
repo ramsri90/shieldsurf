@@ -20,8 +20,17 @@ An ultra-low-memory Rust web browser powered by **Brave's native Rust `adblock` 
 - **Full uBlock Origin Filter Lists**: Ships with a built-in baseline ruleset offline and automatically syncs official `uAssets` lists (`uBlock filters`, `Privacy`, `Badware`, `Quick fixes`, `Unbreak`) + `EasyList`, `EasyPrivacy`, and `Peter Lowe's` in the background.
 - **uBO Redirects, Scriptlets & Procedural Rules**: Supports `$redirect=noopjs` / `1x1.gif`, `+js(...)` scriptlets (`set-constant`, `abort-on-property-read`, `abort-current-inline-script`, `nobab`, `noeval`, `nowebrtc`, etc.), and procedural filters (`:has-text()`, `:upward()`, `:style()`, `:remove()`).
 - **uBO Element Picker & Medium Mode**: Click **Block Element on Page (uBO Picker)** in the shield popover to pick any DOM element interactively, toggle **Block 3rd-Party Scripts (Medium Mode)** or **Block Remote Fonts**, or import existing uBlock `.txt` filter lists.
-- **Invisible Brave Search**: Non-URL omnibox queries and the New Tab search box silently route through Brave Search with no search-engine branding or switcher UI.
+- **Personal Search Engine (Brave / DuckDuckGo)**: Choose your preferred search engine separately for **normal tabs** and **private tabs** from the **Search Engine** button in the toolbar or the **Filter Lists & Settings** dialog. Both the omnibox and the New Tab search box use the selected engine (defaults: Brave Search for both). Choices are persisted in `config.json` (`search_engine` and `private_search_engine`).
 - **Native GTK3 HeaderBar & Downloads**: Native Linux client-side decorations with automatic downloads saved to `~/Downloads`.
+
+## Search Engine
+
+Choose a personal search engine independently for **normal tabs** and **private tabs**:
+
+- **Brave Search** (default) — `https://search.brave.com/search?q=...`
+- **DuckDuckGo** — `https://duckduckgo.com/?q=...`
+
+Open the **Search Engine** popover from the toolbar (magnifying-glass icon), or use the **Search Engine** section in **Filter Lists & Settings**, to set **Normal Tab Search Engine** and **Private Tab Search Engine**. Both the omnibox and the New Tab search box follow the selected engine for the active tab, and both choices are saved in `config.json`.
 
 ## Build & Run
 
@@ -35,7 +44,7 @@ cargo build --release --workspace
 ## Shortcuts
 
 - `Ctrl+T` — New Tab
-- `Ctrl+Shift+P` — New Private Tab
+- `Ctrl+Shift+N` — New Private Tab
 - `Ctrl+W` — Close Tab
 - `Ctrl+L` — Focus Omnibox
 - `Ctrl+R` / `F5` — Reload

@@ -188,5 +188,9 @@ mod tests {
             resolve_omnibox_input("rust browser adblock", SearchEngine::BraveSearch),
             "https://search.brave.com/search?q=rust+browser+adblock"
         );
+        assert_eq!(
+            resolve_omnibox_input("rust browser adblock", SearchEngine::DuckDuckGo),
+            "https://duckduckgo.com/?q=rust+browser+adblock"
+        );
     }
 }

@@ -3,19 +3,57 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
-/// Pure Brave Search backend (invisible to user UI, zero search-engine clutter).
+/// Personal search engine choice for normal and private tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SearchEngine {
     #[default]
     BraveSearch,
+    DuckDuckGo,
     #[serde(other)]
     LegacyRedirectToBrave,
 }
 
 impl SearchEngine {
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchEngine::BraveSearch | SearchEngine::LegacyRedirectToBrave => "Brave Search",
+            SearchEngine::DuckDuckGo => "DuckDuckGo",
+        }
+    }
+
+    /// Form action URL for the New Tab search box.
+    pub fn search_action_url(self) -> &'static str {
+        match self {
+            SearchEngine::BraveSearch | SearchEngine::LegacyRedirectToBrave => {
+                "https://search.brave.com/search"
+            }
+            SearchEngine::DuckDuckGo => "https://duckduckgo.com/",
+        }
+    }
+
     pub fn search_url(self, query: &str) -> String {
         let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
-        format!("https://search.brave.com/search?q={encoded}")
+        match self {
+            SearchEngine::DuckDuckGo => format!("https://duckduckgo.com/?q={encoded}"),
+            SearchEngine::BraveSearch | SearchEngine::LegacyRedirectToBrave => {
+                format!("https://search.brave.com/search?q={encoded}")
+            }
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "brave" => Some(SearchEngine::BraveSearch),
+            "duckduckgo" => Some(SearchEngine::DuckDuckGo),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            SearchEngine::DuckDuckGo => "duckduckgo",
+            SearchEngine::BraveSearch | SearchEngine::LegacyRedirectToBrave => "brave",
+        }
     }
 }
 
@@ -46,7 +84,10 @@ pub struct HistoryEntry {
 #[serde(default)]
 pub struct BrowserConfig {
     pub homepage: String,
+    /// Search engine used for normal tabs (omnibox + New Tab search box).
     pub search_engine: SearchEngine,
+    /// Search engine used for private tabs (omnibox + New Tab search box).
+    pub private_search_engine: SearchEngine,
     pub shields_global_enabled: bool,
     pub cosmetic_filtering_enabled: bool,
     pub block_third_party_scripts: bool,
@@ -70,6 +111,7 @@ impl Default for BrowserConfig {
         Self {
             homepage: "shield://home".to_string(),
             search_engine: SearchEngine::BraveSearch,
+            private_search_engine: SearchEngine::BraveSearch,
             shields_global_enabled: true,
             cosmetic_filtering_enabled: true,
             block_third_party_scripts: false,
@@ -132,7 +174,12 @@ impl BrowserConfig {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
-                cfg.search_engine = SearchEngine::BraveSearch;
+                if cfg.search_engine == SearchEngine::LegacyRedirectToBrave {
+                    cfg.search_engine = SearchEngine::BraveSearch;
+                }
+                if cfg.private_search_engine == SearchEngine::LegacyRedirectToBrave {
+                    cfg.private_search_engine = SearchEngine::BraveSearch;
+                }
                 // Ensure any newly added default uBO lists are present
                 for def in crate::default_lists::default_filter_lists() {
                     if !cfg.filter_lists.iter().any(|l| l.id == def.id) {
@@ -152,6 +199,14 @@ impl BrowserConfig {
         fs::create_dir_all(&dir)?;
         let json = serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string());
         fs::write(Self::config_path(), json)
+    }
+
+    pub fn search_engine_for(&self, is_private: bool) -> SearchEngine {
+        if is_private {
+            self.private_search_engine
+        } else {
+            self.search_engine
+        }
     }
 
     pub fn is_shields_enabled_for(&self, host: Option<&str>) -> bool {
@@ -198,5 +253,45 @@ impl BrowserConfig {
             },
         );
         self.history.truncate(400);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_search_engine_urls() {
+        assert_eq!(
+            SearchEngine::BraveSearch.search_url("rust browser adblock"),
+            "https://search.brave.com/search?q=rust+browser+adblock"
+        );
+        assert_eq!(
+            SearchEngine::DuckDuckGo.search_url("rust browser adblock"),
+            "https://duckduckgo.com/?q=rust+browser+adblock"
+        );
+        assert_eq!(
+            SearchEngine::BraveSearch.search_action_url(),
+            "https://search.brave.com/search"
+        );
+        assert_eq!(
+            SearchEngine::DuckDuckGo.search_action_url(),
+            "https://duckduckgo.com/"
+        );
+    }
+
+    #[test]
+    fn test_private_search_engine_config() {
+        let mut cfg = BrowserConfig::default();
+        assert_eq!(cfg.search_engine_for(false), SearchEngine::BraveSearch);
+        assert_eq!(cfg.search_engine_for(true), SearchEngine::BraveSearch);
+        cfg.private_search_engine = SearchEngine::DuckDuckGo;
+        assert_eq!(cfg.search_engine_for(false), SearchEngine::BraveSearch);
+        assert_eq!(cfg.search_engine_for(true), SearchEngine::DuckDuckGo);
+        assert_eq!(
+            SearchEngine::from_id("duckduckgo"),
+            Some(SearchEngine::DuckDuckGo)
+        );
+        assert_eq!(SearchEngine::DuckDuckGo.id(), "duckduckgo");
     }
 }

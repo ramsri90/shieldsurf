@@ -1,7 +1,7 @@
 use crate::adblock_engine::{
     compute_config_fingerprint, download_filter_list, list_file_path, ShieldEngine,
 };
-use crate::config::BrowserConfig;
+use crate::config::{BrowserConfig, SearchEngine};
 use crate::home::render_home_html;
 use crate::ipc::SharedShieldState;
 use crate::memory::{
@@ -358,7 +358,7 @@ pub fn init_web_context(
 
     let st_for_scheme = Arc::clone(&state);
     ctx.register_uri_scheme("shield", move |req| {
-        let html = render_home_html(&st_for_scheme);
+        let html = render_home_html(&st_for_scheme, ephemeral);
         let bytes = glib::Bytes::from_owned(html.into_bytes());
         let len = bytes.len() as i64;
         let stream = gio::MemoryInputStream::from_bytes(&bytes);
@@ -587,6 +587,15 @@ pub fn launch_browser(
     pw_btn.style_context().add_class("nav-btn");
     pw_btn.set_tooltip_text(Some("Password Manager"));
 
+    let search_engine_btn = gtk::Button::new();
+    search_engine_btn.set_image(Some(&gtk::Image::from_icon_name(
+        Some("system-search-symbolic"),
+        gtk::IconSize::Menu,
+    )));
+    search_engine_btn.set_relief(gtk::ReliefStyle::None);
+    search_engine_btn.style_context().add_class("nav-btn");
+    search_engine_btn.set_tooltip_text(Some("Search Engine (Normal / Private Tabs)"));
+
     let new_priv_btn = gtk::Button::new();
     new_priv_btn.set_image(Some(&gtk::Image::from_icon_name(
         Some("changes-prevent-symbolic"),
@@ -594,7 +603,7 @@ pub fn launch_browser(
     )));
     new_priv_btn.set_relief(gtk::ReliefStyle::None);
     new_priv_btn.style_context().add_class("nav-btn");
-    new_priv_btn.set_tooltip_text(Some("New Private Tab (Ctrl+Shift+P)"));
+    new_priv_btn.set_tooltip_text(Some("New Private Tab (Ctrl+Shift+N)"));
 
     let menu_btn = gtk::Button::new();
     menu_btn.set_image(Some(&gtk::Image::from_icon_name(
@@ -612,6 +621,7 @@ pub fn launch_browser(
     toolbar.pack_start(&omnibox, true, true, 4);
     toolbar.pack_start(&bookmark_btn, false, false, 0);
     toolbar.pack_start(&shield_btn, false, false, 1);
+    toolbar.pack_start(&search_engine_btn, false, false, 0);
     toolbar.pack_start(&mem_btn, false, false, 1);
     toolbar.pack_start(&ext_btn, false, false, 0);
     toolbar.pack_start(&pw_btn, false, false, 0);
@@ -760,7 +770,11 @@ pub fn launch_browser(
         let a = Rc::clone(&app);
         omnibox.connect_activate(move |entry| {
             let text = entry.text().to_string();
-            let engine = a.borrow().state.read().unwrap().config.search_engine;
+            let engine = {
+                let b = a.borrow();
+                let is_private = b.active_tab().map(|t| t.is_private).unwrap_or(false);
+                b.state.read().unwrap().config.search_engine_for(is_private)
+            };
             let resolved = resolve_omnibox_input(&text, engine);
             navigate_active(&a, &resolved);
         });
@@ -772,6 +786,10 @@ pub fn launch_browser(
     {
         let a = Rc::clone(&app);
         shield_btn.connect_clicked(move |btn| show_shields_popover(&a, btn));
+    }
+    {
+        let a = Rc::clone(&app);
+        search_engine_btn.connect_clicked(move |btn| show_search_engine_popover(&a, btn));
     }
     {
         let a = Rc::clone(&app);
@@ -842,7 +860,7 @@ pub fn launch_browser(
                 open_tab(&a, "shield://home", false, true);
                 return glib::Propagation::Stop;
             }
-            if ctrl && shift && (kv == keys::p || kv == keys::P) {
+            if ctrl && shift && (kv == keys::n || kv == keys::N) {
                 open_tab(&a, "shield://home", true, true);
                 return glib::Propagation::Stop;
             }
@@ -2086,6 +2104,94 @@ fn show_memory_popover(app: &Rc<RefCell<BrowserApp>>, btn: &gtk::Button) {
     pop.popup();
 }
 
+fn build_search_engine_section(app: &Rc<RefCell<BrowserApp>>) -> gtk::Box {
+    let section = gtk::Box::new(gtk::Orientation::Vertical, 6);
+
+    let header = gtk::Label::new(None);
+    header.set_markup("<b>Search Engine</b>");
+    header.set_halign(gtk::Align::Start);
+    section.pack_start(&header, false, false, 0);
+
+    let add_engine_row =
+        |label_text: &str, initial: SearchEngine, on_change: Box<dyn Fn(SearchEngine)>| {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let lbl = gtk::Label::new(Some(label_text));
+            lbl.set_halign(gtk::Align::Start);
+            let combo = gtk::ComboBoxText::new();
+            combo.append(Some(SearchEngine::BraveSearch.id()), SearchEngine::BraveSearch.label());
+            combo.append(Some(SearchEngine::DuckDuckGo.id()), SearchEngine::DuckDuckGo.label());
+            combo.set_active_id(Some(initial.id()));
+            combo.connect_changed(move |c| {
+                if let Some(id) = c.active_id() {
+                    if let Some(engine) = SearchEngine::from_id(id.as_str()) {
+                        on_change(engine);
+                    }
+                }
+            });
+            row.pack_start(&lbl, true, true, 0);
+            row.pack_end(&combo, false, false, 0);
+            row
+        };
+
+    let (normal_engine, private_engine) = {
+        let g = app.borrow().state.read().unwrap();
+        (g.config.search_engine, g.config.private_search_engine)
+    };
+
+    {
+        let a = Rc::clone(app);
+        section.pack_start(
+            &add_engine_row(
+                "Normal Tab Search Engine:",
+                normal_engine,
+                Box::new(move |engine| {
+                    if let Ok(mut w) = a.borrow().state.write() {
+                        w.config.search_engine = engine;
+                        let _ = w.config.save();
+                    }
+                }),
+            ),
+            false,
+            false,
+            0,
+        );
+    }
+    {
+        let a = Rc::clone(app);
+        section.pack_start(
+            &add_engine_row(
+                "Private Tab Search Engine:",
+                private_engine,
+                Box::new(move |engine| {
+                    if let Ok(mut w) = a.borrow().state.write() {
+                        w.config.private_search_engine = engine;
+                        let _ = w.config.save();
+                    }
+                }),
+            ),
+            false,
+            false,
+            0,
+        );
+    }
+
+    section
+}
+
+fn show_search_engine_popover(app: &Rc<RefCell<BrowserApp>>, btn: &gtk::Button) {
+    let pop = gtk::Popover::new(Some(btn));
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    vbox.set_margin_top(10);
+    vbox.set_margin_bottom(10);
+    vbox.set_margin_start(12);
+    vbox.set_margin_end(12);
+    vbox.set_width_request(300);
+    vbox.pack_start(&build_search_engine_section(app), false, false, 0);
+    pop.add(&vbox);
+    pop.show_all();
+    pop.popup();
+}
+
 fn show_main_menu_popover(app: &Rc<RefCell<BrowserApp>>, btn: &gtk::Button) {
     let pop = gtk::Popover::new(Some(btn));
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -2124,7 +2230,7 @@ fn show_main_menu_popover(app: &Rc<RefCell<BrowserApp>>, btn: &gtk::Button) {
         let a = Rc::clone(app);
         vbox.pack_start(
             &add_item(
-                "New Private Tab (Ctrl+Shift+P)",
+                "New Private Tab (Ctrl+Shift+N)",
                 Box::new(move || open_tab(&a, "shield://home", true, true)),
             ),
             false,
@@ -2213,7 +2319,10 @@ fn show_filter_lists_dialog(app: &Rc<RefCell<BrowserApp>>) {
     vbox.set_margin_start(14);
     vbox.set_margin_end(14);
 
-    // Filter lists header + Update button (no search engine switcher — pure invisible Brave Search)
+    // Personal search engine selection (normal + private tabs)
+    vbox.pack_start(&build_search_engine_section(app), false, false, 0);
+
+    // Filter lists header + Update button
     let fl_head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let fl_title = gtk::Label::new(None);
     fl_title.set_markup("<b>uBlock Origin Filter Lists (ABP / uBO Syntax)</b>");
