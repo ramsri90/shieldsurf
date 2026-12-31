@@ -1148,6 +1148,15 @@ pub fn show_filter_lists_dialog(parent: HWND, shared_state: Arc<RwLock<SharedShi
     state.changed.get()
 }
 
+/// Parse uBlock Origin `.txt` filter-list content into a vector of rules.
+/// Blank lines and comment lines (starting with `!`) are skipped.
+pub fn parse_txt_import_rules(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(|l| l.trim().to_string())
+        .filter(|t| !t.is_empty() && !t.starts_with('!'))
+        .collect()
+}
+
 fn pick_txt_file(owner: HWND) -> Option<std::path::PathBuf> {
     let dialog: IFileOpenDialog =
         unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
@@ -1256,16 +1265,14 @@ unsafe extern "system" fn lists_dlg_proc(
                 ID_LISTS_IMPORT => {
                     if let Some(path) = pick_txt_file(hwnd) {
                         if let Ok(raw) = std::fs::read_to_string(&path) {
+                            let rules = parse_txt_import_rules(&raw);
                             let mut existing = read_text(st.custom_edit);
                             if !existing.is_empty() && !existing.ends_with('\n') {
                                 existing.push_str("\r\n");
                             }
-                            for line in raw.lines() {
-                                let t = line.trim();
-                                if !t.is_empty() && !t.starts_with('!') {
-                                    existing.push_str(t);
-                                    existing.push_str("\r\n");
-                                }
+                            for rule in &rules {
+                                existing.push_str(rule);
+                                existing.push_str("\r\n");
                             }
                             set_text(st.custom_edit, &existing);
                         }
@@ -1320,5 +1327,36 @@ unsafe extern "system" fn lists_dlg_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_txt_import_rules_skips_comments_and_blanks() {
+        let raw = "! This is a comment\n\
+                   ||example.com^$important\n\
+                   \n\
+                     ||tracker.com^   \n\
+                   ! Another comment\n\
+                   ||ads.com^";
+        let rules = parse_txt_import_rules(raw);
+        assert_eq!(
+            rules,
+            vec![
+                "||example.com^$important".to_string(),
+                "||tracker.com^".to_string(),
+                "||ads.com^".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_txt_import_rules_empty_input() {
+        let raw = "! only comments\n\n\n";
+        let rules = parse_txt_import_rules(raw);
+        assert!(rules.is_empty());
     }
 }
