@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{
     RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
     DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_MEDIUM,
-    FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -987,8 +987,20 @@ impl AppWindow {
             })
             .unwrap_or_else(|| (0, String::new(), String::new()));
 
+        let extra_pids: Vec<u32> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|t| t.browser_process_id)
+            .collect();
+        let mem = crate::memory::measure_browser_memory_with_pids(&extra_pids);
+        let metric = crate::memory::metric_label();
         println!(
-            "SMOKE_RESULT total_mb=0.0 main_mb=0.0 webkit_mb=0.0 webkit_procs=0 blocked={blocked} rules={rules} webview2_pid={pid} url={url} title={title}"
+            "SMOKE_RESULT metric=\"{metric}\" total_mb={:.1} main_mb={:.1} webview_mb={:.1} webview_procs={} blocked={blocked} rules={rules} webview2_pid={pid} url={url} title={title}",
+            mem.total_mb(),
+            mem.main_mb(),
+            mem.webkit_mb(),
+            mem.webkit_proc_count
         );
         unsafe {
             let _ = DestroyWindow(self.hwnd);

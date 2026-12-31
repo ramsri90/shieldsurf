@@ -2,6 +2,7 @@ use crate::adblock_engine::{CosmeticPayload, ShieldEngine};
 use crate::config::BrowserConfig;
 use crate::privacy::{extract_host, maybe_upgrade_https, strip_tracking_params};
 use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
