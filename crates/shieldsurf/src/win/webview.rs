@@ -94,7 +94,8 @@ impl ShortcutAction {
             Some(Self::PrevTab)
         } else if ctrl && !shift && vk == VK_F.0 {
             Some(Self::FindInPage)
-        } else if ctrl && !shift && (vk == VK_OEM_PLUS.0 || vk == VK_ADD.0) {
+        } else if ctrl && (vk == VK_OEM_PLUS.0 || vk == VK_ADD.0) {
+            // "Ctrl++" arrives as Ctrl+Shift+= on many layouts, so accept plus with or without Shift.
             Some(Self::ZoomIn)
         } else if ctrl && !shift && (vk == VK_OEM_MINUS.0 || vk == VK_SUBTRACT.0) {
             Some(Self::ZoomOut)
@@ -1235,6 +1236,10 @@ mod tests {
         assert_eq!(ShortcutAction::match_key(VK_F.0, true, false), Some(ShortcutAction::FindInPage));
         assert_eq!(
             ShortcutAction::match_key(VK_OEM_PLUS.0, true, false),
+            Some(ShortcutAction::ZoomIn)
+        );
+        assert_eq!(
+            ShortcutAction::match_key(VK_OEM_PLUS.0, true, true),
             Some(ShortcutAction::ZoomIn)
         );
         assert_eq!(ShortcutAction::match_key(VK_ADD.0, true, false), Some(ShortcutAction::ZoomIn));

@@ -28,7 +28,7 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+    EnableWindow, GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_A, VK_CONTROL,
     VK_ESCAPE, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -126,6 +126,50 @@ fn search_engine_button_label(engine: SearchEngine) -> &'static str {
     match engine {
         SearchEngine::DuckDuckGo => "DDG",
         SearchEngine::BraveSearch | SearchEngine::LegacyRedirectToBrave => "Brave",
+    }
+}
+
+/// Debug-only verification hook gate: returns the mode only when an isolated
+/// `SHIELDSURF_DATA_DIR` is set and does not resolve to the real profile folder.
+#[cfg(debug_assertions)]
+fn isolated_verify_mode(var: &str) -> Option<String> {
+    let mode = match std::env::var(var) {
+        Ok(mode) if mode == "1" || mode == "2" => mode,
+        _ => return None,
+    };
+    let raw = std::env::var("SHIELDSURF_DATA_DIR").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok(given_canon) = std::fs::canonicalize(trimmed) else {
+        eprintln!("{var} ignored: SHIELDSURF_DATA_DIR must be an existing isolated directory");
+        return None;
+    };
+    if !given_canon.is_dir() {
+        eprintln!("{var} ignored: SHIELDSURF_DATA_DIR is not a directory");
+        return None;
+    }
+    let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) else {
+        eprintln!("{var} ignored: LOCALAPPDATA is unavailable, cannot prove profile isolation");
+        return None;
+    };
+    let real = std::path::PathBuf::from(&local).join("shieldsurf");
+    let real_canon = std::fs::canonicalize(&real).ok().or_else(|| {
+        std::fs::canonicalize(std::path::PathBuf::from(&local))
+            .ok()
+            .map(|p| p.join("shieldsurf"))
+    });
+    match real_canon {
+        Some(real_canon) if given_canon == real_canon => {
+            eprintln!("{var} ignored: SHIELDSURF_DATA_DIR resolves to the real ShieldSurf profile");
+            None
+        }
+        Some(_) => Some(mode),
+        None => {
+            eprintln!("{var} ignored: cannot resolve the real ShieldSurf profile path");
+            None
+        }
     }
 }
 
@@ -435,6 +479,12 @@ impl WindowManager {
         let all: Vec<Rc<AppWindow>> = self.windows.borrow().clone();
         for win in all {
             win.sync_chrome(false);
+            // Re-render any open shield:// page so its search form uses the new engine.
+            if let Some(tab) = win.tabs.borrow().get(win.active_index.get()).cloned() {
+                if tab.url().starts_with("shield://") {
+                    tab.navigate("shield://home", &win.shared_state);
+                }
+            }
         }
     }
 
@@ -1431,17 +1481,18 @@ impl AppWindow {
             }
         };
 
-        if let Some(mode) = std::env::var("SHIELDSURF_VERIFY_PHASE2").ok() {
-            if mode == "1" || mode == "2" {
+        // Verification-only hooks are compiled ONLY into debug builds and require an
+        // isolated SHIELDSURF_DATA_DIR, so they can never touch the real profile/config.
+        #[cfg(debug_assertions)]
+        {
+            if let Some(mode) = isolated_verify_mode("SHIELDSURF_VERIFY_PHASE2") {
                 self.run_phase2_verification(&mode);
                 unsafe {
                     let _ = DestroyWindow(self.hwnd);
                 }
                 return;
             }
-        }
-        if let Some(mode) = std::env::var("SHIELDSURF_VERIFY_PHASE3").ok() {
-            if mode == "1" || mode == "2" {
+            if let Some(mode) = isolated_verify_mode("SHIELDSURF_VERIFY_PHASE3") {
                 self.run_phase3_verification(&mode);
                 unsafe {
                     let _ = DestroyWindow(self.hwnd);
@@ -1679,6 +1730,7 @@ impl AppWindow {
         }
     }
 
+    #[cfg(debug_assertions)]
     fn run_phase2_verification(&self, mode: &str) {
         use std::sync::atomic::AtomicBool;
         let fail = |reason: &str| -> ! {
@@ -1994,6 +2046,7 @@ impl AppWindow {
         );
     }
 
+    #[cfg(debug_assertions)]
     fn run_phase3_verification(&self, mode: &str) {
         let fail = |reason: &str| -> ! {
             eprintln!("VERIFY_P3_FAIL: {reason}");
@@ -2678,6 +2731,15 @@ unsafe extern "system" fn omnibox_subclass_proc(
                 let _ = PostMessageW(Some(main_hwnd), WM_APP_SHORTCUT, WPARAM(100), LPARAM(0));
                 return LRESULT(0);
             }
+            if ctrl && !shift && vk == VK_A.0 {
+                let _ = SendMessageW(
+                    hwnd,
+                    EM_SETSEL,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(-1isize)),
+                );
+                return LRESULT(0);
+            }
             if vk == VK_ESCAPE.0 {
                 let _ = PostMessageW(Some(main_hwnd), WM_APP_SHORTCUT, WPARAM(101), LPARAM(0));
                 return LRESULT(0);
@@ -2872,15 +2934,10 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_APP_SEARCH_ENGINE_CHANGED => {
-            app.sync_chrome(false);
             if let Some(mgr) = app.manager.upgrade() {
                 mgr.sync_all_windows();
-            }
-            // Re-render an open New Tab page so its search form reflects the new engine immediately.
-            if let Some(tab) = app.tabs.borrow().get(app.active_index.get()).cloned() {
-                if tab.url().starts_with("shield://") {
-                    tab.navigate("shield://home", &app.shared_state);
-                }
+            } else {
+                app.sync_chrome(false);
             }
             LRESULT(0)
         }
