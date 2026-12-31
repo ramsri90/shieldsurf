@@ -83,6 +83,53 @@ struct EventTokens {
     accelerator_key_pressed: i64,
 }
 
+struct TabCloseGuard {
+    controller: ICoreWebView2Controller,
+    webview: ICoreWebView2,
+    tokens: RefCell<EventTokens>,
+    closed: Cell<bool>,
+}
+
+impl TabCloseGuard {
+    fn close(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
+        let tokens = std::mem::take(&mut *self.tokens.borrow_mut());
+        unsafe {
+            if tokens.navigation_starting != 0 {
+                let _ = self.webview.remove_NavigationStarting(tokens.navigation_starting);
+            }
+            if tokens.navigation_completed != 0 {
+                let _ = self.webview.remove_NavigationCompleted(tokens.navigation_completed);
+            }
+            if tokens.document_title_changed != 0 {
+                let _ = self.webview.remove_DocumentTitleChanged(tokens.document_title_changed);
+            }
+            if tokens.source_changed != 0 {
+                let _ = self.webview.remove_SourceChanged(tokens.source_changed);
+            }
+            if tokens.new_window_requested != 0 {
+                let _ = self.webview.remove_NewWindowRequested(tokens.new_window_requested);
+            }
+            if tokens.accelerator_key_pressed != 0 {
+                let _ = self
+                    .controller
+                    .remove_AcceleratorKeyPressed(tokens.accelerator_key_pressed);
+            }
+            let _ = self.controller.SetIsVisible(false);
+            let _ = self.controller.Close();
+        }
+    }
+}
+
+impl Drop for TabCloseGuard {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[derive(Clone)]
 pub struct TabWebView {
     #[allow(dead_code)]
     pub id: u64,
@@ -91,13 +138,12 @@ pub struct TabWebView {
     pub browser_process_id: Option<u32>,
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
-    tokens: EventTokens,
+    close_guard: Rc<TabCloseGuard>,
     /// Tracks the virtual `shield://` URL currently rendered via `NavigateToString`
     /// so WebView2's internal `about:blank` source/title events don't clobber the omnibox.
     showing_shield_url: Rc<RefCell<Option<String>>>,
     /// Set when navigating back/forward via our history stack so we don't truncate forward entries.
     suppress_history_push: Rc<Cell<bool>>,
-    closed: bool,
 }
 
 impl TabWebView {
@@ -229,6 +275,13 @@ impl TabWebView {
             &mut tokens,
         );
 
+        let close_guard = Rc::new(TabCloseGuard {
+            controller: controller.clone(),
+            webview: webview.clone(),
+            tokens: RefCell::new(tokens),
+            closed: Cell::new(false),
+        });
+
         let tab = Self {
             id,
             is_private,
@@ -236,10 +289,9 @@ impl TabWebView {
             browser_process_id,
             controller,
             webview,
-            tokens,
+            close_guard,
             showing_shield_url,
             suppress_history_push,
-            closed: false,
         };
 
         tab.navigate(initial_url, shared_state);
@@ -458,48 +510,7 @@ impl TabWebView {
     }
 
     pub fn close(&mut self) {
-        if self.closed {
-            return;
-        }
-        self.closed = true;
-        unsafe {
-            if self.tokens.navigation_starting != 0 {
-                let _ = self
-                    .webview
-                    .remove_NavigationStarting(self.tokens.navigation_starting);
-            }
-            if self.tokens.navigation_completed != 0 {
-                let _ = self
-                    .webview
-                    .remove_NavigationCompleted(self.tokens.navigation_completed);
-            }
-            if self.tokens.document_title_changed != 0 {
-                let _ = self
-                    .webview
-                    .remove_DocumentTitleChanged(self.tokens.document_title_changed);
-            }
-            if self.tokens.source_changed != 0 {
-                let _ = self.webview.remove_SourceChanged(self.tokens.source_changed);
-            }
-            if self.tokens.new_window_requested != 0 {
-                let _ = self
-                    .webview
-                    .remove_NewWindowRequested(self.tokens.new_window_requested);
-            }
-            if self.tokens.accelerator_key_pressed != 0 {
-                let _ = self
-                    .controller
-                    .remove_AcceleratorKeyPressed(self.tokens.accelerator_key_pressed);
-            }
-            let _ = self.controller.SetIsVisible(false);
-            let _ = self.controller.Close();
-        }
-    }
-}
-
-impl Drop for TabWebView {
-    fn drop(&mut self) {
-        self.close();
+        self.close_guard.close();
     }
 }
 

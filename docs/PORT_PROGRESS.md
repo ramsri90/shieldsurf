@@ -1,22 +1,21 @@
 # ShieldSurf Windows Port — Progress Log
 
 - **Branch:** `windows-port` (baseline `91084a3` — "Add per-tab search engine selection and update private tab shortcut")
-- **Phase status:** **Phase 1 (Foundation) complete** — awaiting user approval before Phase 2.
+- **Phase status:** **Phase 1 (Foundation) — Hotfix applied, awaiting user approval before Phase 2.**
 - **Subagent definitions:** `.agents/agents/{auditor,core-engineer,webview-engineer,qa-reviewer}.md`
 
 ## Phase Checklist
 - [x] **Phase 0 — Audit:** Repo read-only audit, feature inventory, portability map, architecture recommendation, risk register.
-- [x] **Phase 1 — Foundation:** Target-gated `Cargo.toml`s & `adblock_webext`; shared interfaces (`app_core.rs`, `ipc::evaluate_request`); Windows backends (`config.rs`, `adblock_engine.rs` via `ureq`, `memory.rs` `Private WS`, `passwords.rs` DPAPI, `extensions.rs` path traversal fix + tests, `ubo_resources.rs` JS bridge); Win32 + WebView2 foundation (`win/mod.rs`, `runtime.rs`, `webview.rs`, `window.rs`), `--release` build, 22/22 unit tests, and `--smoke-test` verified.
+- [x] **Phase 1 — Foundation:** Target-gated `Cargo.toml`s & `adblock_webext`; shared interfaces (`app_core.rs`, `ipc::evaluate_request`); Windows backends (`config.rs`, `adblock_engine.rs` via `ureq`, `memory.rs` `Private WS`, `passwords.rs` DPAPI, `extensions.rs` path traversal fix + tests, `ubo_resources.rs` JS bridge); Win32 + WebView2 foundation (`win/mod.rs`, `runtime.rs`, `webview.rs`, `window.rs`), panic hook (`%LOCALAPPDATA%\shieldsurf\crash.log`), multi-tab `--smoke-test`, `--release` build, 22/22 unit tests.
 - [ ] **Phase 2 — Adblock:** `WebResourceRequested` + CDP `Fetch`, redirects, `+js()` scriptlets, cosmetic/procedural filtering, element picker, Medium Mode, Block Remote Fonts, filter lists sync/editor/import.
 - [ ] **Phase 3 — Search & Private Mode:** Brave/DuckDuckGo toolbar popover + Filter Lists & Settings dropdowns, `shield://home` search parity, all shortcuts (`Ctrl+F`, `Ctrl++`/`-`/`0`, `F12`), `IsInPrivateModeEnabled` profile isolation.
 - [ ] **Phase 4 — Remaining Features:** Sleeping tabs, memory governor & live `Private WS` RAM monitor, DPAPI Password Manager UI, Bookmarks & History UI, Extensions UI, Downloads (`%USERPROFILE%\Downloads`), Find, Zoom, DevTools.
 - [ ] **Phase 5 — Release:** Full test suite, `.github/workflows` (`windows-latest` + Linux), packaging (`.ico`, manifest, version resource), README Windows instructions, final parity report.
 
-## Phase 1 Verification Summary
-- `cargo test -p shieldsurf --offline`: **22 passed, 0 failed** (MSVC `14.44.35207` / Windows SDK `10.0.26100.0`).
-- `cargo build --release -p shieldsurf --offline`: succeeded (`target\release\shieldsurf.exe`, 3,507,200 bytes).
-- `target\release\shieldsurf.exe --smoke-test`: exited 0 with `SMOKE_RESULT metric="Private WS" total_mb=74.1 main_mb=3.0 webview_mb=71.1 webview_procs=6 blocked=0 rules=228 webview2_pid=15288 url=shield://home title=New Tab`.
-- Linux build (`cargo build --release --workspace` on Linux): **untested** on this Windows host (deferred to CI after push).
+## Phase 1 Correction & Root Cause Log
+- **Earlier gap:** The initial Phase 1 `--smoke-test` (`8304c6d`) only launched 1 initial tab and exited; it did **not** exercise opening new tabs (`+`, `Ctrl+T`, `Ctrl+Shift+N`), duplicating tabs, switching tabs, or closing middle tabs.
+- **Root cause found (`RUST_BACKTRACE=1`):** `AppWindow::open_tab` held `self.tabs.borrow_mut()` while calling `prev.set_visible(false)` (`ICoreWebView2Controller::SetIsVisible(false)`). Hiding the focused WebView2 child HWND caused Windows to synchronously dispatch `WM_SETFOCUS` to `main_wnd_proc`, which called `app.tabs.borrow()` -> `panic!("RefCell already mutably borrowed")` inside `extern "system" fn main_wnd_proc` -> non-unwinding panic abort.
+- **Fix:** Made `TabWebView` `Clone` (via `Rc<TabCloseGuard>`) and `Controls` `Copy`; dropped all `RefCell` borrows (`tabs`, `controls`) before any WebView2 COM or Win32 call across `open_tab`, `duplicate_tab`, `switch_to_tab`, `close_tab`, `layout_chrome`, and `main_wnd_proc`. Added a panic hook writing to `%LOCALAPPDATA%\shieldsurf\crash.log` without tab URLs, and extended `--smoke-test` to open multiple normal/private/duplicated tabs, switch between them, and close middle tabs (exiting non-zero on failure).
 
 ## Known Baseline Bugs Found During Audit (Ask Before Changing Linux Behavior)
 1. `memory.rs:157-159` hardcodes `CacheModel::WebBrowser` and `tab.rs:38` hardcodes `set_enable_page_cache(true)` (ignoring `low_memory_mode`).

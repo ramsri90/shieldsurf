@@ -229,6 +229,7 @@ fn hit_test_tab_strip(layout: &TabStripLayout, x: i32, y: i32) -> TabHit {
     TabHit::None
 }
 
+#[derive(Clone, Copy)]
 struct Controls {
     btn_back: HWND,
     btn_forward: HWND,
@@ -656,7 +657,8 @@ impl AppWindow {
         };
         self.omnibox_rect.set(omni_border_rect);
 
-        if let Some(ctrl) = self.controls.borrow().as_ref() {
+        let ctrl = *self.controls.borrow();
+        if let Some(ctrl) = ctrl {
             unsafe {
                 let _ = MoveWindow(ctrl.btn_back, x, row_y, btn_w, btn_h, true);
                 x += btn_w + gap;
@@ -683,7 +685,8 @@ impl AppWindow {
         }
 
         let content = self.content_rect();
-        if let Some(tab) = self.tabs.borrow().get(self.active_index.get()) {
+        let active = self.tabs.borrow().get(self.active_index.get()).cloned();
+        if let Some(tab) = active {
             tab.set_bounds(content);
         }
     }
@@ -718,17 +721,20 @@ impl AppWindow {
             return Ok(());
         }
 
+        let prev = self.tabs.borrow().get(self.active_index.get()).cloned();
+        if let Some(prev) = prev {
+            prev.set_visible(false);
+        }
+
         let new_idx = {
             let mut tabs = self.tabs.borrow_mut();
-            if let Some(prev) = tabs.get(self.active_index.get()) {
-                prev.set_visible(false);
-            }
             tabs.push(new_tab);
             tabs.len() - 1
         };
         self.active_index.set(new_idx);
 
-        if let Some(active) = self.tabs.borrow().get(new_idx) {
+        let active = self.tabs.borrow().get(new_idx).cloned();
+        if let Some(active) = active {
             active.set_bounds(self.content_rect());
             active.set_visible(true);
             active.focus();
@@ -738,23 +744,36 @@ impl AppWindow {
         Ok(())
     }
 
+    pub fn duplicate_tab(&self, idx: usize) -> Result<(), String> {
+        let info = self
+            .tabs
+            .borrow()
+            .get(idx)
+            .map(|t| (t.url(), t.is_private));
+        let Some((url, is_private)) = info else {
+            return Ok(());
+        };
+        self.open_tab(&url, is_private)
+    }
+
     fn switch_to_tab(&self, idx: usize) {
-        let len = self.tabs.borrow().len();
-        if idx >= len || idx == self.active_index.get() {
-            return;
-        }
-        let bounds = self.content_rect();
-        {
+        let old_idx = self.active_index.get();
+        let (old, new_tab) = {
             let tabs = self.tabs.borrow();
-            if let Some(old) = tabs.get(self.active_index.get()) {
-                old.set_visible(false);
+            if idx >= tabs.len() || idx == old_idx {
+                return;
             }
-            self.active_index.set(idx);
-            if let Some(new_tab) = tabs.get(idx) {
-                new_tab.set_bounds(bounds);
-                new_tab.set_visible(true);
-                new_tab.focus();
-            }
+            (tabs.get(old_idx).cloned(), tabs.get(idx).cloned())
+        };
+        if let Some(old) = old {
+            old.set_visible(false);
+        }
+        self.active_index.set(idx);
+        let bounds = self.content_rect();
+        if let Some(new_tab) = new_tab {
+            new_tab.set_bounds(bounds);
+            new_tab.set_visible(true);
+            new_tab.focus();
         }
         self.sync_chrome(true);
         self.invalidate_chrome();
@@ -789,7 +808,8 @@ impl AppWindow {
         self.active_index.set(next_active);
 
         let bounds = self.content_rect();
-        if let Some(active) = self.tabs.borrow().get(next_active) {
+        let active = self.tabs.borrow().get(next_active).cloned();
+        if let Some(active) = active {
             active.set_bounds(bounds);
             active.set_visible(true);
             active.focus();
@@ -837,7 +857,8 @@ impl AppWindow {
             let _ = SetWindowTextW(self.hwnd, PCWSTR::from_raw(win_title_w.as_ptr()));
         }
 
-        if let Some(ctrl) = self.controls.borrow().as_ref() {
+        let ctrl = *self.controls.borrow();
+        if let Some(ctrl) = ctrl {
             unsafe {
                 let _ = EnableWindow(ctrl.btn_back, can_back);
                 let _ = EnableWindow(ctrl.btn_forward, can_fwd);
@@ -874,7 +895,8 @@ impl AppWindow {
     }
 
     fn focus_omnibox(&self) {
-        if let Some(ctrl) = self.controls.borrow().as_ref() {
+        let ctrl = *self.controls.borrow();
+        if let Some(ctrl) = ctrl {
             unsafe {
                 let _ = SetFocus(Some(ctrl.omnibox));
                 let _ = SendMessageW(
@@ -894,19 +916,22 @@ impl AppWindow {
             .get(self.active_index.get())
             .map(|t| t.url())
             .unwrap_or_default();
-        if let Some(ctrl) = self.controls.borrow().as_ref() {
+        let ctrl = *self.controls.borrow();
+        if let Some(ctrl) = ctrl {
             let url_w = wide_null(&url);
             unsafe {
                 let _ = SetWindowTextW(ctrl.omnibox, PCWSTR::from_raw(url_w.as_ptr()));
             }
         }
-        if let Some(tab) = self.tabs.borrow().get(self.active_index.get()) {
+        let active = self.tabs.borrow().get(self.active_index.get()).cloned();
+        if let Some(tab) = active {
             tab.focus();
         }
     }
 
     fn submit_omnibox(&self) {
-        let text = if let Some(ctrl) = self.controls.borrow().as_ref() {
+        let ctrl = *self.controls.borrow();
+        let text = if let Some(ctrl) = ctrl {
             read_window_text(ctrl.omnibox)
         } else {
             return;
@@ -919,7 +944,8 @@ impl AppWindow {
             .unwrap_or_default();
         let resolved = crate::privacy::resolve_omnibox_input(&text, engine);
 
-        if let Some(tab) = self.tabs.borrow().get(self.active_index.get()) {
+        let active = self.tabs.borrow().get(self.active_index.get()).cloned();
+        if let Some(tab) = active {
             tab.navigate(&resolved, &self.shared_state);
             tab.focus();
         }
@@ -945,7 +971,8 @@ impl AppWindow {
                 self.focus_omnibox();
             }
             ShortcutAction::Reload => {
-                if let Some(tab) = self.tabs.borrow().get(self.active_index.get()) {
+                let active = self.tabs.borrow().get(self.active_index.get()).cloned();
+                if let Some(tab) = active {
                     tab.reload(&self.shared_state);
                 }
             }
@@ -967,6 +994,59 @@ impl AppWindow {
                 let _ = KillTimer(Some(self.hwnd), SMOKE_TIMER_ID);
             }
         }
+
+        let fail = |reason: &str| -> ! {
+            eprintln!("SMOKE_FAIL: {reason}");
+            std::process::exit(1);
+        };
+
+        // Exercise multi-tab creation (normal + private + duplicate), switching, and middle-tab close.
+        if let Err(e) = self.open_tab("shield://home", false) {
+            fail(&format!("open normal tab failed: {e}"));
+        }
+        if let Err(e) = self.open_tab("shield://home", true) {
+            fail(&format!("open private tab failed: {e}"));
+        }
+        if let Err(e) = self.open_tab("data:text/html,<h1>Smoke</h1>", false) {
+            fail(&format!("open data tab failed: {e}"));
+        }
+        if let Err(e) = self.duplicate_tab(2) {
+            fail(&format!("duplicate private tab failed: {e}"));
+        }
+
+        self.switch_to_tab(0);
+        self.switch_to_tab(2);
+        self.switch_to_tab(4);
+
+        // Close a middle tab (index 1) and verify remaining tab count & private isolation.
+        self.close_tab(1);
+        {
+            let tabs = self.tabs.borrow();
+            if tabs.len() != 4 {
+                fail(&format!("expected 4 tabs after middle close, got {}", tabs.len()));
+            }
+            if tabs[0].is_private || !tabs[1].is_private || tabs[2].is_private || !tabs[3].is_private {
+                fail("private tab isolation mismatch after tab operations");
+            }
+        }
+
+        // Measure memory while multiple normal & private tabs are live, then close extra tabs cleanly.
+        let extra_pids: Vec<u32> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|t| t.browser_process_id)
+            .collect();
+        let mem = crate::memory::measure_browser_memory_with_pids(&extra_pids);
+        let metric = crate::memory::metric_label();
+
+        self.close_tab(3);
+        self.close_tab(2);
+        self.close_tab(1);
+        if self.tabs.borrow().len() != 1 {
+            fail("expected 1 tab remaining after closing extra smoke tabs");
+        }
+
         let (blocked, rules) = match self.shared_state.read() {
             Ok(guard) => (
                 guard.total_blocked.load(Ordering::Relaxed),
@@ -987,16 +1067,8 @@ impl AppWindow {
             })
             .unwrap_or_else(|| (0, String::new(), String::new()));
 
-        let extra_pids: Vec<u32> = self
-            .tabs
-            .borrow()
-            .iter()
-            .filter_map(|t| t.browser_process_id)
-            .collect();
-        let mem = crate::memory::measure_browser_memory_with_pids(&extra_pids);
-        let metric = crate::memory::metric_label();
         println!(
-            "SMOKE_RESULT metric=\"{metric}\" total_mb={:.1} main_mb={:.1} webview_mb={:.1} webview_procs={} blocked={blocked} rules={rules} webview2_pid={pid} url={url} title={title}",
+            "SMOKE_RESULT metric=\"{metric}\" total_mb={:.1} main_mb={:.1} webview_mb={:.1} webview_procs={} blocked={blocked} rules={rules} webview2_pid={pid} url={url} title={title} smoke_tabs_tested=5",
             mem.total_mb(),
             mem.main_mb(),
             mem.webkit_mb(),
@@ -1499,7 +1571,8 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_MOVE => {
-            if let Some(tab) = app.tabs.borrow().get(app.active_index.get()) {
+            let active = app.tabs.borrow().get(app.active_index.get()).cloned();
+            if let Some(tab) = active {
                 tab.notify_parent_window_position_changed();
             }
             LRESULT(0)
@@ -1509,7 +1582,8 @@ unsafe extern "system" fn main_wnd_proc(
             let focused = GetFocus();
             let omni_hwnd = app.controls.borrow().as_ref().map(|c| c.omnibox);
             if Some(focused) != omni_hwnd {
-                if let Some(tab) = app.tabs.borrow().get(app.active_index.get()) {
+                let active = app.tabs.borrow().get(app.active_index.get()).cloned();
+                if let Some(tab) = active {
                     tab.focus();
                 }
             }
@@ -1556,24 +1630,28 @@ unsafe extern "system" fn main_wnd_proc(
             let code = hiword(wparam.0) as u32;
             match (id, code) {
                 (ID_BTN_BACK, BN_CLICKED) => {
-                    if let Some(tab) = app.tabs.borrow().get(app.active_index.get()) {
+                    let active = app.tabs.borrow().get(app.active_index.get()).cloned();
+                    if let Some(tab) = active {
                         tab.go_back(&app.shared_state);
                     }
                     app.sync_chrome(true);
                 }
                 (ID_BTN_FORWARD, BN_CLICKED) => {
-                    if let Some(tab) = app.tabs.borrow().get(app.active_index.get()) {
+                    let active = app.tabs.borrow().get(app.active_index.get()).cloned();
+                    if let Some(tab) = active {
                         tab.go_forward(&app.shared_state);
                     }
                     app.sync_chrome(true);
                 }
                 (ID_BTN_RELOAD, BN_CLICKED) => {
-                    if let Some(tab) = app.tabs.borrow().get(app.active_index.get()) {
+                    let active = app.tabs.borrow().get(app.active_index.get()).cloned();
+                    if let Some(tab) = active {
                         tab.reload(&app.shared_state);
                     }
                 }
                 (ID_BTN_HOME, BN_CLICKED) => {
-                    if let Some(tab) = app.tabs.borrow().get(app.active_index.get()) {
+                    let active = app.tabs.borrow().get(app.active_index.get()).cloned();
+                    if let Some(tab) = active {
                         tab.navigate("shield://home", &app.shared_state);
                         tab.focus();
                     }
