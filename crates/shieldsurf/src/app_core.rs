@@ -66,6 +66,21 @@ impl TabMeta {
     }
 }
 
+/// Cycles tab index forward (`Ctrl+Tab`) or backward (`Ctrl+Shift+Tab`), wrapping at both ends.
+pub fn cycle_tab_index(current: usize, len: usize, forward: bool) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let cur = current % len;
+    if forward {
+        (cur + 1) % len
+    } else if cur == 0 {
+        len - 1
+    } else {
+        cur - 1
+    }
+}
+
 /// Returns IDs of inactive tabs eligible for auto-sleep.
 /// Skips the active tab, already sleeping tabs, and internal `shield://` pages.
 pub fn pick_tabs_to_auto_sleep(
@@ -148,6 +163,21 @@ pub fn sanitize_download_path(dir: &Path, suggested: &str) -> PathBuf {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn test_cycle_tab_index_wraps_both_ends() {
+        assert_eq!(cycle_tab_index(0, 0, true), 0);
+        assert_eq!(cycle_tab_index(0, 1, true), 0);
+        assert_eq!(cycle_tab_index(0, 1, false), 0);
+
+        assert_eq!(cycle_tab_index(0, 3, true), 1);
+        assert_eq!(cycle_tab_index(1, 3, true), 2);
+        assert_eq!(cycle_tab_index(2, 3, true), 0);
+
+        assert_eq!(cycle_tab_index(2, 3, false), 1);
+        assert_eq!(cycle_tab_index(1, 3, false), 0);
+        assert_eq!(cycle_tab_index(0, 3, false), 2);
+    }
 
     #[test]
     fn test_pick_tabs_to_auto_sleep() {

@@ -44,7 +44,8 @@ cargo build --release --workspace
 ## Shortcuts
 
 - `Ctrl+T` — New Tab
-- `Ctrl+Shift+N` — New Private Tab
+- `Ctrl+Shift+N` — New Private Window (Windows) / New Private Tab (Linux)
+- `Ctrl+Tab` / `Ctrl+Shift+Tab` — Next / Previous Tab
 - `Ctrl+W` — Close Tab
 - `Ctrl+L` — Focus Omnibox
 - `Ctrl+R` / `F5` — Reload

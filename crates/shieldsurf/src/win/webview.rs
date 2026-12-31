@@ -16,7 +16,7 @@ use webview2_com::{
 use windows::core::{BOOL, Error as WinError, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_F5, VK_L, VK_N, VK_R, VK_SHIFT, VK_T, VK_W,
+    GetKeyState, VK_CONTROL, VK_F5, VK_L, VK_N, VK_R, VK_SHIFT, VK_T, VK_TAB, VK_W,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -36,6 +36,8 @@ pub enum ShortcutAction {
     CloseTab = 3,
     FocusOmnibox = 4,
     Reload = 5,
+    NextTab = 6,
+    PrevTab = 7,
 }
 
 impl ShortcutAction {
@@ -46,12 +48,14 @@ impl ShortcutAction {
             3 => Some(Self::CloseTab),
             4 => Some(Self::FocusOmnibox),
             5 => Some(Self::Reload),
+            6 => Some(Self::NextTab),
+            7 => Some(Self::PrevTab),
             _ => None,
         }
     }
 
     /// Maps a virtual key + modifier state to a ShieldSurf shortcut.
-    /// Private tab shortcut is strictly `Ctrl+Shift+N`.
+    /// Private window shortcut is strictly `Ctrl+Shift+N`.
     pub fn match_key(vk: u16, ctrl: bool, shift: bool) -> Option<Self> {
         if ctrl && !shift && vk == VK_T.0 {
             Some(Self::NewTab)
@@ -63,6 +67,10 @@ impl ShortcutAction {
             Some(Self::FocusOmnibox)
         } else if (ctrl && !shift && vk == VK_R.0) || (!ctrl && !shift && vk == VK_F5.0) {
             Some(Self::Reload)
+        } else if ctrl && !shift && vk == VK_TAB.0 {
+            Some(Self::NextTab)
+        } else if ctrl && shift && vk == VK_TAB.0 {
+            Some(Self::PrevTab)
         } else {
             None
         }
@@ -755,5 +763,22 @@ fn register_event_handlers(
         if unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut token) }.is_ok() {
             tokens.accelerator_key_pressed = token;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shortcut_match_key_includes_ctrl_tab_and_private_window() {
+        assert_eq!(ShortcutAction::match_key(VK_T.0, true, false), Some(ShortcutAction::NewTab));
+        assert_eq!(
+            ShortcutAction::match_key(VK_N.0, true, true),
+            Some(ShortcutAction::NewPrivateTab)
+        );
+        assert_eq!(ShortcutAction::match_key(VK_TAB.0, true, false), Some(ShortcutAction::NextTab));
+        assert_eq!(ShortcutAction::match_key(VK_TAB.0, true, true), Some(ShortcutAction::PrevTab));
+        assert_eq!(ShortcutAction::match_key(VK_TAB.0, false, false), None);
     }
 }

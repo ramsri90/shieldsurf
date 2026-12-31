@@ -49,7 +49,8 @@ fn main() {
         println!(
             "ShieldSurf — Ultra-low-memory Rust browser with Brave-powered adblocking\n\n\
              Usage:\n  shieldsurf [URL]\n\n\
-             Shortcuts:\n  Ctrl+T         New Tab\n  Ctrl+Shift+N   New Private Tab\n  \
+             Shortcuts:\n  Ctrl+T         New Tab\n  Ctrl+Shift+N   New Private Window / Tab\n  \
+             Ctrl+Tab       Next Tab\n  Ctrl+Shift+Tab Previous Tab\n  \
              Ctrl+W         Close Tab\n  Ctrl+L         Focus URL Bar\n  \
              Ctrl+R / F5    Reload\n  Ctrl+F         Find in Page\n  \
              Ctrl++ / Ctrl+- / Ctrl+0  Zoom\n  F12            DevTools"

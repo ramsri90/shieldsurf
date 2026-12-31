@@ -2,14 +2,16 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
@@ -31,17 +33,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MoveWindow,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BN_CLICKED, BS_OWNERDRAW,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EC_LEFTMARGIN, EC_RIGHTMARGIN, EN_KILLFOCUS,
-    EN_SETFOCUS, ES_AUTOHSCROLL, ES_LEFT, GWLP_USERDATA, HMENU, IDC_ARROW, MINMAXINFO, MSG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW, WM_CHAR,
-    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
-    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetClientRect,
+    GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BN_CLICKED,
+    BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EC_LEFTMARGIN, EC_RIGHTMARGIN,
+    EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_LEFT, GA_ROOT, GWLP_USERDATA, HMENU, IDC_ARROW,
+    MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WNDCLASSEXW, WM_CHAR, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 use crate::ipc::SharedShieldState;
@@ -67,7 +70,9 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 
 // Dark theme palette matching ShieldSurf's dark aesthetic (#111827 / #1e1e2e + teal/purple accents).
 const COLOR_BG: COLORREF = rgb(0x11, 0x18, 0x27);
+const COLOR_BG_PRIVATE: COLORREF = rgb(0x1b, 0x11, 0x2b);
 const COLOR_TOOLBAR: COLORREF = rgb(0x1b, 0x23, 0x33);
+const COLOR_TOOLBAR_PRIVATE: COLORREF = rgb(0x24, 0x16, 0x38);
 const COLOR_BORDER: COLORREF = rgb(0x2a, 0x36, 0x4b);
 const COLOR_TAB_ACTIVE: COLORREF = rgb(0x24, 0x30, 0x46);
 const COLOR_TAB_INACTIVE: COLORREF = rgb(0x16, 0x1e, 0x2e);
@@ -328,9 +333,120 @@ fn create_fonts(dpi: u32) -> (HFONT, HFONT, HFONT) {
     )
 }
 
+pub struct WindowManager {
+    pub shared_state: Arc<RwLock<SharedShieldState>>,
+    environment: RefCell<Option<ICoreWebView2Environment>>,
+    windows: RefCell<Vec<Rc<AppWindow>>>,
+}
+
+impl WindowManager {
+    pub fn new(shared_state: Arc<RwLock<SharedShieldState>>) -> Rc<Self> {
+        Rc::new(Self {
+            shared_state,
+            environment: RefCell::new(None),
+            windows: RefCell::new(Vec::new()),
+        })
+    }
+
+    pub fn set_environment(&self, env: ICoreWebView2Environment) {
+        *self.environment.borrow_mut() = Some(env);
+    }
+
+    pub fn open_window(
+        self: &Rc<Self>,
+        is_private: bool,
+        initial_url: &str,
+    ) -> Result<Rc<AppWindow>, String> {
+        let env = self
+            .environment
+            .borrow()
+            .clone()
+            .ok_or_else(|| "WebView2 environment is not initialized.".to_string())?;
+
+        let app = AppWindow::create(
+            Arc::clone(&self.shared_state),
+            Rc::downgrade(self),
+            is_private,
+        )?;
+        app.set_environment(env);
+        self.windows.borrow_mut().push(Rc::clone(&app));
+
+        if let Err(err) = app.open_tab(initial_url, is_private) {
+            self.windows.borrow_mut().retain(|w| w.hwnd != app.hwnd);
+            unsafe {
+                let _ = DestroyWindow(app.hwnd);
+            }
+            return Err(err);
+        }
+        app.show();
+        Ok(app)
+    }
+
+    fn on_window_destroyed(&self, hwnd: HWND) {
+        self.windows.borrow_mut().retain(|w| w.hwnd != hwnd);
+        if self.windows.borrow().is_empty() {
+            unsafe { PostQuitMessage(0) };
+        }
+    }
+
+    pub fn window_count(&self) -> usize {
+        self.windows.borrow().len()
+    }
+
+    pub fn private_window_count(&self) -> usize {
+        self.windows
+            .borrow()
+            .iter()
+            .filter(|w| w.is_private_window)
+            .count()
+    }
+
+    fn find_window_for_msg(&self, hwnd: HWND) -> Option<Rc<AppWindow>> {
+        if hwnd.0.is_null() {
+            return self.windows.borrow().first().cloned();
+        }
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        let windows = self.windows.borrow();
+        windows
+            .iter()
+            .find(|w| w.hwnd == hwnd || (!root.0.is_null() && w.hwnd == root))
+            .cloned()
+            .or_else(|| windows.first().cloned())
+    }
+
+    /// Runs the standard Win32 message loop across all browser windows.
+    pub fn run_message_loop(&self) {
+        let mut msg = MSG::default();
+        loop {
+            let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if res.0 <= 0 {
+                break;
+            }
+
+            if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
+                let ctrl = is_key_down(VK_CONTROL.0 as i32);
+                let shift = is_key_down(VK_SHIFT.0 as i32);
+                if let Some(action) = ShortcutAction::match_key(msg.wParam.0 as u16, ctrl, shift) {
+                    if let Some(win) = self.find_window_for_msg(msg.hwnd) {
+                        win.handle_shortcut(action);
+                    }
+                    continue;
+                }
+            }
+
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
 pub struct AppWindow {
     pub hwnd: HWND,
+    pub is_private_window: bool,
     pub shared_state: Arc<RwLock<SharedShieldState>>,
+    manager: Weak<WindowManager>,
     environment: RefCell<Option<ICoreWebView2Environment>>,
     tabs: RefCell<Vec<TabWebView>>,
     active_index: Cell<usize>,
@@ -348,14 +464,22 @@ pub struct AppWindow {
 }
 
 impl AppWindow {
-    /// Registers the window class and creates the main browser window (initially hidden).
-    pub fn create(shared_state: Arc<RwLock<SharedShieldState>>) -> Result<Rc<Self>, String> {
+    /// Registers the window class and creates a browser window (initially hidden).
+    pub fn create(
+        shared_state: Arc<RwLock<SharedShieldState>>,
+        manager: Weak<WindowManager>,
+        is_private_window: bool,
+    ) -> Result<Rc<Self>, String> {
         let hmodule = unsafe { GetModuleHandleW(None) }.map_err(|e| {
             format!("GetModuleHandleW failed: {} (0x{:08X})", e.message(), e.code().0 as u32)
         })?;
         let hinstance = HINSTANCE::from(hmodule);
         let class_name_w = wide_null(WINDOW_CLASS_NAME);
-        let title_w = wide_null("ShieldSurf");
+        let title_w = wide_null(if is_private_window {
+            "Private — ShieldSurf"
+        } else {
+            "ShieldSurf"
+        });
         let bg_brush = unsafe { CreateSolidBrush(COLOR_BG) };
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
 
@@ -416,6 +540,16 @@ impl AppWindow {
                 (&dark_mode as *const i32).cast::<c_void>(),
                 size_of::<i32>() as u32,
             );
+            if is_private_window {
+                // DWMWA_BORDER_COLOR (34) on Windows 11: purple frame for private windows.
+                let border = COLOR_ACCENT_PRIVATE.0;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(34),
+                    (&border as *const u32).cast::<c_void>(),
+                    size_of::<u32>() as u32,
+                );
+            }
         }
 
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
@@ -435,7 +569,9 @@ impl AppWindow {
 
         let app = Rc::new(Self {
             hwnd,
+            is_private_window,
             shared_state,
+            manager,
             environment: RefCell::new(None),
             tabs: RefCell::new(Vec::new()),
             active_index: Cell::new(0),
@@ -691,7 +827,9 @@ impl AppWindow {
         }
     }
 
-    pub fn open_tab(&self, initial_url: &str, is_private: bool) -> Result<(), String> {
+    pub fn open_tab(&self, initial_url: &str, _is_private: bool) -> Result<(), String> {
+        // Enforce strict window isolation: normal windows hold normal tabs, private windows hold private tabs.
+        let effective_private = self.is_private_window;
         // Clone the environment handle without holding a RefCell borrow across wait_with_pump_w.
         let env = self
             .environment
@@ -709,7 +847,7 @@ impl AppWindow {
             self.hwnd,
             &env,
             initial_url,
-            is_private,
+            effective_private,
             bounds,
             pending,
             &self.shared_state,
@@ -754,6 +892,15 @@ impl AppWindow {
             return Ok(());
         };
         self.open_tab(&url, is_private)
+    }
+
+    pub fn cycle_tab(&self, forward: bool) {
+        let len = self.tabs.borrow().len();
+        if len <= 1 {
+            return;
+        }
+        let next = crate::app_core::cycle_tab_index(self.active_index.get(), len, forward);
+        self.switch_to_tab(next);
     }
 
     fn switch_to_tab(&self, idx: usize) {
@@ -819,11 +966,21 @@ impl AppWindow {
     }
 
     fn active_is_private(&self) -> bool {
-        self.tabs
-            .borrow()
-            .get(self.active_index.get())
-            .map(|t| t.is_private)
-            .unwrap_or(false)
+        self.is_private_window
+            || self
+                .tabs
+                .borrow()
+                .get(self.active_index.get())
+                .map(|t| t.is_private)
+                .unwrap_or(false)
+    }
+
+    fn open_private_window(&self) {
+        if let Some(mgr) = self.manager.upgrade() {
+            if let Err(err) = mgr.open_window(true, "shield://home") {
+                show_message_box(Some(self.hwnd), "Failed to Open Private Window", &err, true);
+            }
+        }
     }
 
     fn sync_chrome(&self, force_omnibox: bool) {
@@ -955,14 +1112,12 @@ impl AppWindow {
     fn handle_shortcut(&self, action: ShortcutAction) {
         match action {
             ShortcutAction::NewTab => {
-                if let Err(err) = self.open_tab("shield://home", false) {
+                if let Err(err) = self.open_tab("shield://home", self.is_private_window) {
                     show_message_box(Some(self.hwnd), "Failed to Open Tab", &err, true);
                 }
             }
             ShortcutAction::NewPrivateTab => {
-                if let Err(err) = self.open_tab("shield://home", true) {
-                    show_message_box(Some(self.hwnd), "Failed to Open Private Tab", &err, true);
-                }
+                self.open_private_window();
             }
             ShortcutAction::CloseTab => {
                 self.close_tab(self.active_index.get());
@@ -976,13 +1131,19 @@ impl AppWindow {
                     tab.reload(&self.shared_state);
                 }
             }
+            ShortcutAction::NextTab => {
+                self.cycle_tab(true);
+            }
+            ShortcutAction::PrevTab => {
+                self.cycle_tab(false);
+            }
         }
     }
 
     fn drain_pending_new_windows(&self) {
         let items: Vec<(String, bool)> = self.pending_new_windows.borrow_mut().drain(..).collect();
-        for (url, is_private) in items {
-            if let Err(err) = self.open_tab(&url, is_private) {
+        for (url, _is_private) in items {
+            if let Err(err) = self.open_tab(&url, self.is_private_window) {
                 show_message_box(Some(self.hwnd), "Failed to Open Link in Tab", &err, true);
             }
         }
@@ -1000,51 +1161,105 @@ impl AppWindow {
             std::process::exit(1);
         };
 
-        // Exercise multi-tab creation (normal + private + duplicate), switching, and middle-tab close.
+        // 1. Exercise multi-tab creation in normal window, Ctrl+Tab / Ctrl+Shift+Tab wrapping, and middle-tab close.
         if let Err(e) = self.open_tab("shield://home", false) {
             fail(&format!("open normal tab failed: {e}"));
-        }
-        if let Err(e) = self.open_tab("shield://home", true) {
-            fail(&format!("open private tab failed: {e}"));
         }
         if let Err(e) = self.open_tab("data:text/html,<h1>Smoke</h1>", false) {
             fail(&format!("open data tab failed: {e}"));
         }
-        if let Err(e) = self.duplicate_tab(2) {
-            fail(&format!("duplicate private tab failed: {e}"));
+        if let Err(e) = self.duplicate_tab(1) {
+            fail(&format!("duplicate normal tab failed: {e}"));
+        }
+        if self.tabs.borrow().len() != 4 {
+            fail("expected 4 normal tabs");
+        }
+        // Currently at index 3; Ctrl+Tab wraps to 0, Ctrl+Shift+Tab wraps back to 3.
+        self.handle_shortcut(ShortcutAction::NextTab);
+        if self.active_index.get() != 0 {
+            fail(&format!("Ctrl+Tab wrap failed: expected 0, got {}", self.active_index.get()));
+        }
+        self.handle_shortcut(ShortcutAction::PrevTab);
+        if self.active_index.get() != 3 {
+            fail(&format!("Ctrl+Shift+Tab wrap failed: expected 3, got {}", self.active_index.get()));
+        }
+        self.handle_shortcut(ShortcutAction::NextTab);
+        self.handle_shortcut(ShortcutAction::NextTab);
+        if self.active_index.get() != 1 {
+            fail(&format!("Ctrl+Tab step failed: expected 1, got {}", self.active_index.get()));
+        }
+        // Normal window must never hold private tabs.
+        if self.tabs.borrow().iter().any(|t| t.is_private) {
+            fail("normal window contained a private tab");
         }
 
-        self.switch_to_tab(0);
-        self.switch_to_tab(2);
-        self.switch_to_tab(4);
-
-        // Close a middle tab (index 1) and verify remaining tab count & private isolation.
+        // Close middle tab (index 1) and check remaining count.
         self.close_tab(1);
-        {
-            let tabs = self.tabs.borrow();
-            if tabs.len() != 4 {
-                fail(&format!("expected 4 tabs after middle close, got {}", tabs.len()));
-            }
-            if tabs[0].is_private || !tabs[1].is_private || tabs[2].is_private || !tabs[3].is_private {
-                fail("private tab isolation mismatch after tab operations");
-            }
+        if self.tabs.borrow().len() != 3 {
+            fail("expected 3 tabs after middle close");
         }
 
-        // Measure memory while multiple normal & private tabs are live, then close extra tabs cleanly.
-        let extra_pids: Vec<u32> = self
+        // 2. Exercise private windows (Ctrl+Shift+N -> new private window; multiple private windows; tabs stay private).
+        let Some(mgr) = self.manager.upgrade() else {
+            fail("WindowManager unavailable during smoke test");
+        };
+        let priv1 = match mgr.open_window(true, "shield://home") {
+            Ok(w) => w,
+            Err(e) => fail(&format!("open 1st private window failed: {e}")),
+        };
+        if let Err(e) = priv1.open_tab("shield://home", false) {
+            fail(&format!("open tab inside private window failed: {e}"));
+        }
+        if let Err(e) = priv1.duplicate_tab(0) {
+            fail(&format!("duplicate tab inside private window failed: {e}"));
+        }
+        if priv1.tabs.borrow().len() != 3 || priv1.tabs.borrow().iter().any(|t| !t.is_private) {
+            fail("private window tab isolation failed");
+        }
+        priv1.handle_shortcut(ShortcutAction::NextTab);
+        if priv1.active_index.get() != 0 {
+            fail("Ctrl+Tab inside private window did not wrap to 0");
+        }
+        let priv2 = match mgr.open_window(true, "shield://home") {
+            Ok(w) => w,
+            Err(e) => fail(&format!("open 2nd private window failed: {e}")),
+        };
+        if mgr.window_count() != 3 || mgr.private_window_count() != 2 {
+            fail(&format!(
+                "expected 3 total / 2 private windows, got {} / {}",
+                mgr.window_count(),
+                mgr.private_window_count()
+            ));
+        }
+
+        // Measure memory while normal + 2 private windows are live.
+        let mut extra_pids: Vec<u32> = self
             .tabs
             .borrow()
             .iter()
             .filter_map(|t| t.browser_process_id)
             .collect();
+        for t in priv1.tabs.borrow().iter().chain(priv2.tabs.borrow().iter()) {
+            if let Some(p) = t.browser_process_id {
+                extra_pids.push(p);
+            }
+        }
         let mem = crate::memory::measure_browser_memory_with_pids(&extra_pids);
         let metric = crate::memory::metric_label();
 
-        self.close_tab(3);
+        // Close private windows one by one; normal window must survive.
+        unsafe {
+            let _ = DestroyWindow(priv2.hwnd);
+            let _ = DestroyWindow(priv1.hwnd);
+        }
+        if mgr.window_count() != 1 || mgr.private_window_count() != 0 {
+            fail("normal window did not survive closing all private windows");
+        }
+
         self.close_tab(2);
         self.close_tab(1);
         if self.tabs.borrow().len() != 1 {
-            fail("expected 1 tab remaining after closing extra smoke tabs");
+            fail("expected 1 normal tab remaining after closing extra smoke tabs");
         }
 
         let (blocked, rules) = match self.shared_state.read() {
@@ -1068,7 +1283,7 @@ impl AppWindow {
             .unwrap_or_else(|| (0, String::new(), String::new()));
 
         println!(
-            "SMOKE_RESULT metric=\"{metric}\" total_mb={:.1} main_mb={:.1} webview_mb={:.1} webview_procs={} blocked={blocked} rules={rules} webview2_pid={pid} url={url} title={title} smoke_tabs_tested=5",
+            "SMOKE_RESULT metric=\"{metric}\" total_mb={:.1} main_mb={:.1} webview_mb={:.1} webview_procs={} blocked={blocked} rules={rules} webview2_pid={pid} url={url} title={title} smoke_tabs_tested=7 smoke_windows_tested=3",
             mem.total_mb(),
             mem.main_mb(),
             mem.webkit_mb(),
@@ -1103,7 +1318,13 @@ impl AppWindow {
                 right: width,
                 bottom: strip_h,
             };
-            FillRect(mem_dc, &strip_rect, gdi.bg_brush);
+            if self.is_private_window {
+                let priv_bg = CreateSolidBrush(COLOR_BG_PRIVATE);
+                FillRect(mem_dc, &strip_rect, priv_bg);
+                let _ = DeleteObject(HGDIOBJ::from(priv_bg));
+            } else {
+                FillRect(mem_dc, &strip_rect, gdi.bg_brush);
+            }
 
             let toolbar_rect = RECT {
                 left: 0,
@@ -1111,7 +1332,13 @@ impl AppWindow {
                 right: width,
                 bottom: chrome_h,
             };
-            FillRect(mem_dc, &toolbar_rect, gdi.toolbar_brush);
+            if self.is_private_window {
+                let priv_tb = CreateSolidBrush(COLOR_TOOLBAR_PRIVATE);
+                FillRect(mem_dc, &toolbar_rect, priv_tb);
+                let _ = DeleteObject(HGDIOBJ::from(priv_tb));
+            } else {
+                FillRect(mem_dc, &toolbar_rect, gdi.toolbar_brush);
+            }
 
             // Bottom hairline divider between toolbar and WebView2 content.
             let divider = RECT {
@@ -1400,7 +1627,7 @@ impl AppWindow {
         let layout = compute_tab_layout(rc.right, self.dpi.get(), self.tabs.borrow().len());
         match hit_test_tab_strip(&layout, x, y) {
             TabHit::NewTab => {
-                if let Err(err) = self.open_tab("shield://home", false) {
+                if let Err(err) = self.open_tab("shield://home", self.is_private_window) {
                     show_message_box(Some(self.hwnd), "Failed to Open Tab", &err, true);
                 }
             }
@@ -1456,31 +1683,10 @@ impl AppWindow {
             tab.close();
         }
         *self.environment.borrow_mut() = None;
-        unsafe { PostQuitMessage(0) };
-    }
-
-    /// Runs the standard Win32 message loop with global shortcut dispatch.
-    pub fn run_message_loop(&self) {
-        let mut msg = MSG::default();
-        loop {
-            let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-            if res.0 <= 0 {
-                break;
-            }
-
-            if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
-                let ctrl = is_key_down(VK_CONTROL.0 as i32);
-                let shift = is_key_down(VK_SHIFT.0 as i32);
-                if let Some(action) = ShortcutAction::match_key(msg.wParam.0 as u16, ctrl, shift) {
-                    self.handle_shortcut(action);
-                    continue;
-                }
-            }
-
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                let _ = DispatchMessageW(&msg);
-            }
+        if let Some(mgr) = self.manager.upgrade() {
+            mgr.on_window_destroyed(self.hwnd);
+        } else {
+            unsafe { PostQuitMessage(0) };
         }
     }
 }
@@ -1531,8 +1737,12 @@ unsafe extern "system" fn omnibox_subclass_proc(
             }
         }
         WM_CHAR => {
-            // Suppress system beep when pressing Enter or Escape in a single-line EDIT control.
-            if wparam.0 == '\r' as usize || wparam.0 == '\n' as usize || wparam.0 == 27 {
+            // Suppress system beep when pressing Enter, Escape, or Ctrl+Tab in a single-line EDIT control.
+            if wparam.0 == '\r' as usize
+                || wparam.0 == '\n' as usize
+                || wparam.0 == 27
+                || (wparam.0 == '\t' as usize && is_key_down(VK_CONTROL.0 as i32))
+            {
                 return LRESULT(0);
             }
         }
@@ -1658,9 +1868,7 @@ unsafe extern "system" fn main_wnd_proc(
                     app.sync_chrome(true);
                 }
                 (ID_BTN_PRIVATE, BN_CLICKED) => {
-                    if let Err(err) = app.open_tab("shield://home", true) {
-                        show_message_box(Some(hwnd), "Failed to Open Private Tab", &err, true);
-                    }
+                    app.open_private_window();
                 }
                 (ID_OMNIBOX, EN_SETFOCUS) => {
                     app.omnibox_focused.set(true);

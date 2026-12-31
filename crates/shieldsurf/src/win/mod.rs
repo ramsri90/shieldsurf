@@ -12,7 +12,6 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
 use crate::ipc::SharedShieldState;
 
@@ -129,28 +128,17 @@ pub fn launch_browser(
         return;
     }
 
-    let app = match window::AppWindow::create(Arc::clone(&shared_state)) {
-        Ok(app) => app,
-        Err(err) => {
-            eprintln!("Failed to create ShieldSurf main window: {err}");
-            runtime::show_message_box(None, "ShieldSurf Startup Error", &err, true);
-            return;
-        }
-    };
-
+    let manager = window::WindowManager::new(Arc::clone(&shared_state));
     let data_dir = runtime::user_data_dir();
     let env = match runtime::create_shared_environment(&data_dir) {
         Ok(env) => env,
         Err(err) => {
             eprintln!("{err}");
-            runtime::show_message_box(Some(app.hwnd), "WebView2 Initialization Error", &err, true);
-            unsafe {
-                let _ = DestroyWindow(app.hwnd);
-            }
+            runtime::show_message_box(None, "WebView2 Initialization Error", &err, true);
             return;
         }
     };
-    app.set_environment(env);
+    manager.set_environment(env);
 
     let start_url = match initial_url.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
@@ -163,19 +151,18 @@ pub fn launch_browser(
         _ => "shield://home".to_string(),
     };
 
-    if let Err(err) = app.open_tab(&start_url, false) {
-        eprintln!("{err}");
-        runtime::show_message_box(Some(app.hwnd), "Failed to Create Initial Tab", &err, true);
-        unsafe {
-            let _ = DestroyWindow(app.hwnd);
+    let app = match manager.open_window(false, &start_url) {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("{err}");
+            runtime::show_message_box(None, "Failed to Create Initial Window", &err, true);
+            return;
         }
-        return;
-    }
+    };
 
-    app.show();
     if let Some(secs) = smoke_test_secs {
         app.start_smoke_timer(secs);
     }
 
-    app.run_message_loop();
+    manager.run_message_loop();
 }
