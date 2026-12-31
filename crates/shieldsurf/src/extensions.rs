@@ -1,7 +1,7 @@
 use crate::config::BrowserConfig;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtensionEntry {
@@ -78,7 +78,7 @@ pub fn read_extension_payload(ext: &ExtensionEntry) -> Option<String> {
             if ext.file_name.is_empty() {
                 return None;
             }
-            let path = extensions_dir().join(&ext.file_name);
+            let path = validate_extension_file_name(&extensions_dir(), &ext.file_name).ok()?;
             fs::read_to_string(path).ok()
         }
     }
@@ -123,9 +123,85 @@ pub fn install_extension_from_file(src: &std::path::Path) -> Result<ExtensionEnt
     })
 }
 
+fn validate_extension_file_name(base_dir: &Path, file_name: &str) -> Result<PathBuf, String> {
+    if file_name.is_empty()
+        || file_name.contains('\0')
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains("..")
+    {
+        return Err(format!("Rejected invalid extension file name: {file_name}"));
+    }
+    let rel = Path::new(file_name);
+    if rel.is_absolute() || rel.has_root() {
+        return Err(format!("Rejected absolute extension file name: {file_name}"));
+    }
+    if rel.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err(format!("Rejected unsafe extension file name: {file_name}"));
+    }
+    let canon_base = fs::canonicalize(base_dir)
+        .map_err(|e| format!("Failed to resolve extensions dir: {e}"))?;
+    let canon_target = fs::canonicalize(base_dir.join(rel))
+        .map_err(|e| format!("Failed to resolve extension file {file_name}: {e}"))?;
+    if !canon_target.starts_with(&canon_base) {
+        return Err(format!(
+            "Rejected extension file escaping extensions directory: {file_name}"
+        ));
+    }
+    Ok(canon_target)
+}
+
+fn validate_content_script_path(src_dir: &Path, canon_src_dir: &Path, rel: &str) -> Result<Option<PathBuf>, String> {
+    if rel.is_empty() || rel.contains('\0') {
+        return Err(format!("Rejected invalid content script path: {rel}"));
+    }
+    if rel.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(format!("Rejected path traversal in content_scripts: {rel}"));
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() || rel_path.has_root() {
+        return Err(format!("Rejected absolute path in content_scripts: {rel}"));
+    }
+    if rel_path.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err(format!("Rejected unsafe path in content_scripts: {rel}"));
+    }
+
+    let joined = src_dir.join(rel_path);
+    if !joined.exists() {
+        return Ok(None);
+    }
+    let canon_target = fs::canonicalize(&joined)
+        .map_err(|e| format!("Failed to resolve content script path '{rel}': {e}"))?;
+    if !canon_target.starts_with(canon_src_dir) {
+        return Err(format!(
+            "Rejected content script path escaping extension directory: {rel}"
+        ));
+    }
+    Ok(Some(canon_target))
+}
+
 /// Imports an unpacked Chrome / Brave extension folder containing `manifest.json`,
 /// bundling its declared `content_scripts` JS/CSS files for injection in ShieldSurf.
-pub fn install_unpacked_extension_dir(src_dir: &std::path::Path) -> Result<ExtensionEntry, String> {
+pub fn install_unpacked_extension_dir(src_dir: &Path) -> Result<ExtensionEntry, String> {
+    install_unpacked_extension_dir_into(src_dir, &extensions_dir())
+}
+
+fn install_unpacked_extension_dir_into(
+    src_dir: &Path,
+    dest_dir: &Path,
+) -> Result<ExtensionEntry, String> {
+    let canon_src_dir = fs::canonicalize(src_dir)
+        .map_err(|e| format!("Cannot resolve extension directory: {e}"))?;
     let manifest_file = src_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_file)
         .map_err(|_| "Selected folder does not contain a Chrome/Brave manifest.json".to_string())?;
@@ -150,17 +226,21 @@ pub fn install_unpacked_extension_dir(src_dir: &std::path::Path) -> Result<Exten
         for cs in scripts {
             if let Some(js_list) = cs.get("js").and_then(|v| v.as_array()) {
                 for rel in js_list.iter().filter_map(|v| v.as_str()) {
-                    if let Ok(code) = fs::read_to_string(src_dir.join(rel)) {
-                        js_bundle.push_str(&code);
-                        js_bundle.push('\n');
+                    if let Some(path) = validate_content_script_path(src_dir, &canon_src_dir, rel)? {
+                        if let Ok(code) = fs::read_to_string(path) {
+                            js_bundle.push_str(&code);
+                            js_bundle.push('\n');
+                        }
                     }
                 }
             }
             if let Some(css_list) = cs.get("css").and_then(|v| v.as_array()) {
                 for rel in css_list.iter().filter_map(|v| v.as_str()) {
-                    if let Ok(code) = fs::read_to_string(src_dir.join(rel)) {
-                        css_bundle.push_str(&code);
-                        css_bundle.push('\n');
+                    if let Some(path) = validate_content_script_path(src_dir, &canon_src_dir, rel)? {
+                        if let Ok(code) = fs::read_to_string(path) {
+                            css_bundle.push_str(&code);
+                            css_bundle.push('\n');
+                        }
                     }
                 }
             }
@@ -176,17 +256,16 @@ pub fn install_unpacked_extension_dir(src_dir: &std::path::Path) -> Result<Exten
         .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
         .collect();
     let id = format!("chrome_{safe_id}");
-    let dir = extensions_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create extensions dir: {e}"))?;
+    fs::create_dir_all(dest_dir).map_err(|e| format!("Failed to create extensions dir: {e}"))?;
 
     let (file_name, kind) = if !js_bundle.is_empty() {
         let fname = format!("{id}.js");
-        fs::write(dir.join(&fname), js_bundle)
+        fs::write(dest_dir.join(&fname), js_bundle)
             .map_err(|e| format!("Failed to write bundled JS: {e}"))?;
         (fname, "js".to_string())
     } else {
         let fname = format!("{id}.css");
-        fs::write(dir.join(&fname), css_bundle)
+        fs::write(dest_dir.join(&fname), css_bundle)
             .map_err(|e| format!("Failed to write bundled CSS: {e}"))?;
         (fname, "css".to_string())
     };
@@ -199,5 +278,95 @@ pub fn install_unpacked_extension_dir(src_dir: &std::path::Path) -> Result<Exten
         enabled: true,
         description,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "shieldsurf_ext_test_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_reject_parent_traversal_in_manifest() {
+        let root = temp_test_dir("traversal");
+        let ext_dir = root.join("ext");
+        let dest_dir = root.join("dest");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(root.join("outside.js"), "alert('escaped');").unwrap();
+        fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"name":"BadExt","content_scripts":[{"js":["../outside.js"]}]}"#,
+        )
+        .unwrap();
+
+        let err = install_unpacked_extension_dir_into(&ext_dir, &dest_dir).unwrap_err();
+        assert!(err.contains("outside.js"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_reject_absolute_path_in_manifest() {
+        let root = temp_test_dir("absolute");
+        let ext_dir = root.join("ext");
+        let dest_dir = root.join("dest");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let outside_file = root.join("secret.js");
+        fs::write(&outside_file, "alert('secret');").unwrap();
+        let manifest = serde_json::json!({
+            "name": "AbsExt",
+            "content_scripts": [{ "js": [outside_file.to_string_lossy()] }]
+        });
+        fs::write(ext_dir.join("manifest.json"), manifest.to_string()).unwrap();
+
+        let err = install_unpacked_extension_dir_into(&ext_dir, &dest_dir).unwrap_err();
+        assert!(err.contains("Rejected"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_allow_valid_relative_content_script() {
+        let root = temp_test_dir("valid");
+        let ext_dir = root.join("ext");
+        let dest_dir = root.join("dest");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(ext_dir.join("content.js"), "console.log('ok');").unwrap();
+        fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"name":"GoodExt","content_scripts":[{"js":["content.js"]}]}"#,
+        )
+        .unwrap();
+
+        let entry = install_unpacked_extension_dir_into(&ext_dir, &dest_dir)
+            .expect("valid relative content.js should succeed");
+        assert_eq!(entry.name, "GoodExt");
+        assert_eq!(entry.kind, "js");
+        let bundled = fs::read_to_string(dest_dir.join(&entry.file_name)).unwrap();
+        assert!(bundled.contains("console.log('ok');"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_validate_extension_file_name_rejects_traversal() {
+        let root = temp_test_dir("fname");
+        assert!(validate_extension_file_name(&root, "../evil.js").is_err());
+        assert!(validate_extension_file_name(&root, "sub/evil.js").is_err());
+        assert!(validate_extension_file_name(&root, "sub\\evil.js").is_err());
+        assert!(validate_extension_file_name(&root, "/etc/passwd").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
 }
 

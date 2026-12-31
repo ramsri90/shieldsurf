@@ -146,6 +146,7 @@ impl Default for BrowserConfig {
 }
 
 impl BrowserConfig {
+    #[cfg(unix)]
     pub fn data_dir() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             if !xdg.is_empty() {
@@ -154,6 +155,16 @@ impl BrowserConfig {
         }
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home).join(".local/share/shieldsurf");
+        }
+        PathBuf::from(".shieldsurf")
+    }
+
+    #[cfg(windows)]
+    pub fn data_dir() -> PathBuf {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local).join("shieldsurf");
+            }
         }
         PathBuf::from(".shieldsurf")
     }
@@ -170,23 +181,42 @@ impl BrowserConfig {
         Self::data_dir().join("engine.dat")
     }
 
+    fn normalize_loaded(mut cfg: Self) -> Self {
+        if cfg.search_engine == SearchEngine::LegacyRedirectToBrave {
+            cfg.search_engine = SearchEngine::BraveSearch;
+        }
+        if cfg.private_search_engine == SearchEngine::LegacyRedirectToBrave {
+            cfg.private_search_engine = SearchEngine::BraveSearch;
+        }
+        // Ensure any newly added default uBO lists are present
+        for def in crate::default_lists::default_filter_lists() {
+            if !cfg.filter_lists.iter().any(|l| l.id == def.id) {
+                cfg.filter_lists.push(def);
+            }
+        }
+        cfg
+    }
+
+    fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
+        let cfg = serde_json::from_str::<Self>(raw)?;
+        Ok(Self::normalize_loaded(cfg))
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
-                if cfg.search_engine == SearchEngine::LegacyRedirectToBrave {
-                    cfg.search_engine = SearchEngine::BraveSearch;
-                }
-                if cfg.private_search_engine == SearchEngine::LegacyRedirectToBrave {
-                    cfg.private_search_engine = SearchEngine::BraveSearch;
-                }
-                // Ensure any newly added default uBO lists are present
-                for def in crate::default_lists::default_filter_lists() {
-                    if !cfg.filter_lists.iter().any(|l| l.id == def.id) {
-                        cfg.filter_lists.push(def);
-                    }
-                }
+            if let Ok(cfg) = Self::from_json_str(&raw) {
                 return cfg;
+            }
+        }
+        #[cfg(windows)]
+        if !path.exists() {
+            let legacy_path = PathBuf::from("config.json");
+            if let Ok(raw) = fs::read_to_string(&legacy_path) {
+                if let Ok(cfg) = Self::from_json_str(&raw) {
+                    let _ = cfg.save();
+                    return cfg;
+                }
             }
         }
         let cfg = Self::default();
@@ -293,5 +323,54 @@ mod tests {
             Some(SearchEngine::DuckDuckGo)
         );
         assert_eq!(SearchEngine::DuckDuckGo.id(), "duckduckgo");
+    }
+
+    #[test]
+    fn test_legacy_and_unknown_search_engine_variants() {
+        let json = r#"{
+            "search_engine": "LegacyRedirectToBrave",
+            "private_search_engine": "SomeRemovedEngine"
+        }"#;
+        let cfg = BrowserConfig::from_json_str(json).expect("legacy config should parse");
+        assert_eq!(cfg.search_engine, SearchEngine::BraveSearch);
+        assert_eq!(cfg.private_search_engine, SearchEngine::BraveSearch);
+    }
+
+    #[test]
+    fn test_missing_private_search_engine_defaults_to_brave() {
+        let json = r#"{
+            "search_engine": "DuckDuckGo"
+        }"#;
+        let cfg = BrowserConfig::from_json_str(json).expect("config without private engine should parse");
+        assert_eq!(cfg.search_engine, SearchEngine::DuckDuckGo);
+        assert_eq!(cfg.private_search_engine, SearchEngine::BraveSearch);
+    }
+
+    #[test]
+    fn test_save_load_round_trip_search_engines() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "shieldsurf_config_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let cfg_path = temp_dir.join("config.json");
+
+        let mut cfg = BrowserConfig::default();
+        cfg.search_engine = SearchEngine::BraveSearch;
+        cfg.private_search_engine = SearchEngine::DuckDuckGo;
+
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        fs::write(&cfg_path, json).unwrap();
+
+        let loaded_raw = fs::read_to_string(&cfg_path).unwrap();
+        let loaded = BrowserConfig::from_json_str(&loaded_raw).unwrap();
+        assert_eq!(loaded.search_engine_for(false), SearchEngine::BraveSearch);
+        assert_eq!(loaded.search_engine_for(true), SearchEngine::DuckDuckGo);
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

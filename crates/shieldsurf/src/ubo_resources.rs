@@ -433,6 +433,8 @@ const onClick=(e)=>{
     target.style.setProperty('display','none','important');
     if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.uboPicker){
       window.webkit.messageHandlers.uboPicker.postMessage(rule);
+    }else if(window.chrome&&window.chrome.webview){
+      window.chrome.webview.postMessage(JSON.stringify({type:'uboPicker',selector:rule}));
     }
   }
   cleanup();

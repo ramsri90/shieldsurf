@@ -199,6 +199,7 @@ pub fn compute_config_fingerprint(config: &BrowserConfig) -> u64 {
 
 /// Downloads a remote uBlock Origin / EasyList filter list using libsoup-3.0
 /// (already linked by WebKitGTK) so no extra HTTP stack bloats memory.
+#[cfg(unix)]
 pub fn download_filter_list(list: &FilterListConfig) -> Result<usize, String> {
     use soup::prelude::*;
 
@@ -220,6 +221,49 @@ pub fn download_filter_list(list: &FilterListConfig) -> Result<usize, String> {
         .map_err(|_| format!("Non-UTF8 filter list from {}", list.name))?;
 
     let count = count_active_lines(text);
+    if count == 0 {
+        return Err(format!("Empty filter list returned from {}", list.name));
+    }
+
+    fs::create_dir_all(BrowserConfig::lists_dir())
+        .map_err(|e| format!("Cannot create lists dir: {e}"))?;
+    fs::write(list_file_path(&list.id), text)
+        .map_err(|e| format!("Cannot write list file: {e}"))?;
+
+    Ok(count)
+}
+
+/// Downloads a remote uBlock Origin / EasyList filter list on Windows using `ureq`.
+#[cfg(windows)]
+pub fn download_filter_list(list: &FilterListConfig) -> Result<usize, String> {
+    use std::io::Read;
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(20))
+        .build();
+    let resp = agent
+        .get(&list.url)
+        .call()
+        .map_err(|e| format!("Download failed for {}: {e}", list.name))?;
+
+    let status = resp.status();
+    if status != 200 {
+        return Err(format!("HTTP {status} downloading {}", list.name));
+    }
+
+    let mut text = String::new();
+    resp.into_reader()
+        .take(64 * 1024 * 1024)
+        .read_to_string(&mut text)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                format!("Non-UTF8 filter list from {}", list.name)
+            } else {
+                format!("Download read failed for {}: {e}", list.name)
+            }
+        })?;
+
+    let count = count_active_lines(&text);
     if count == 0 {
         return Err(format!("Empty filter list returned from {}", list.name));
     }
