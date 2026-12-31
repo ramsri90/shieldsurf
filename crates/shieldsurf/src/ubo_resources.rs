@@ -384,7 +384,9 @@ const apply=()=>{{
   }}
 }};
 apply();
-new MutationObserver(apply).observe(document.documentElement||document.body,{{childList:true,subtree:true}});
+const targetRoot=document.documentElement||document.body;
+if(targetRoot){{new MutationObserver(apply).observe(targetRoot,{{childList:true,subtree:true}});}}
+else{{document.addEventListener('DOMContentLoaded',()=>{{apply();const r=document.documentElement||document.body;if(r)new MutationObserver(apply).observe(r,{{childList:true,subtree:true}});}},{{once:true}});}}
 }})();"#,
     );
 

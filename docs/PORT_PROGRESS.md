@@ -1,7 +1,7 @@
 # ShieldSurf Windows Port — Progress Log
 
 - **Branch:** `windows-port` (baseline `91084a3` — "Add per-tab search engine selection and update private tab shortcut")
-- **Phase status:** **Phase 2 (Adblock) complete** — awaiting user approval before Phase 3.
+- **Phase status:** **Phase 2 (Adblock) complete and verified** — awaiting user approval before Phase 3.
 - **Subagent definitions:** `.agents/agents/{auditor,core-engineer,webview-engineer,qa-reviewer}.md`
 
 ## Phase Checklist
@@ -11,6 +11,18 @@
 - [ ] **Phase 3 — Search & Private Mode:** Brave/DuckDuckGo toolbar popover + Filter Lists & Settings dropdowns, `shield://home` search parity, remaining shortcuts (`Ctrl+F`, `Ctrl++`/`-`/`0`, `F12`).
 - [ ] **Phase 4 — Remaining Features:** Sleeping tabs, memory governor & live `Private WS` RAM monitor, DPAPI Password Manager UI, Bookmarks & History UI, Extensions UI, Downloads (`%USERPROFILE%\Downloads`), Find, Zoom, DevTools.
 - [ ] **Phase 5 — Release:** Full test suite, `.github/workflows` (`windows-latest` + Linux), packaging (`.ico`, manifest, version resource), README Windows instructions, final parity report.
+
+## Phase 2 Verification Evidence (Windows WebView2)
+- `cargo test -p shieldsurf`: **31 passed, 0 failed**; `cargo build --release -p shieldsurf --offline` succeeds.
+- Isolated run (`SHIELDSURF_DATA_DIR` set to a temp dir, `SHIELDSURF_VERIFY_PHASE2=1`, `--smoke-test`, exit code 0):
+  - `VERIFY_P2_PICKER normal_reload="none" private_in_mem="none" leaked_to_disk=false` — normal picker rule persists across reload; private window picker hides in-memory only and never writes to `config.json`.
+  - `VERIFY_P2_MM_FONTS on_blocked=2 off_blocked=0` — Medium Mode (`3p-script`) and `block-remote-font` toggles take effect and revert.
+  - `VERIFY_P2_SITE_TOGGLE off_blocked=0 on_blocked=1` — per-site shields toggle works.
+  - `VERIFY_P2_LIVE_DL rules_before=229 rules_after=3801 result=Some(Ok(3572))` — live Peter Lowe filter list download + rebuild; fixed `ureq` TLS backend (`tls` + `native-tls` features) which previously failed with "no TLS backend is configured".
+  - `VERIFY_P2_PROC_SCRIPTLET {"custom":"none","flag":42,"upward":"none","style":"6.66667px","removed":true}` — custom CSS, `set-constant` scriptlet, `:has-text`, `:upward`, `:style`, `:remove`.
+  - `VERIFY_P2_WEBSOCKET server_received_handshake=true blocked_by_engine=false` — WebSocket limitation documented below.
+- Restart run (same data dir, `SHIELDSURF_VERIFY_PHASE2=2`, `--smoke-test`, exit code 0): `VERIFY_P2_RESTART rules_on_restart=3807 pick_disp="none" custom_disp="none" priv_disp="block"` — downloaded rules, normal picker rule, and custom rule survive restart; private picker rule does not leak.
+- Fixes made during verification: private element-picker non-persistence (`win/webview.rs`); `ubo_resources.rs` MutationObserver guarded for early document state; `config.rs` `SHIELDSURF_DATA_DIR` override for isolated verification; `ureq` TLS backend enabled.
 
 ## Phase 2 Notes: WebView2 Interception Limits
 On Windows, `WebResourceRequested` (`COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL`) handles standard HTTP/HTTPS document, script, stylesheet, image, font, XHR/fetch, and media requests. Requests that `WebResourceRequested` (and CDP `Fetch` without full browser-level target attachment) cannot intercept or block:

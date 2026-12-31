@@ -855,15 +855,33 @@ fn register_event_handlers(
                 validate_web_message(&src_uri, &page_url, &raw_msg)
             {
                 if armed.replace(false) {
-                    if let Ok(mut w) = state.write() {
-                        if !w.config.custom_rules.contains(&rule) {
-                            w.config.custom_rules.push(rule);
-                            let _ = w.config.save();
-                            let _ = crate::app_core::rebuild_and_persist_engine(&mut w);
+                    if is_private {
+                        // Private window: NEVER persist private site rules to config.json or engine.dat on disk.
+                        // Apply the cosmetic hide rule in-memory for this tab session only.
+                        if let Some((_, sel)) = rule.split_once("##") {
+                            if let Some(wv) = sender {
+                                let payload = crate::adblock_engine::CosmeticPayload {
+                                    css: format!("{sel} {{ display: none !important; }}\n"),
+                                    script: String::new(),
+                                };
+                                let js = build_cosmetic_injection_script(&payload, None);
+                                let js_w = wide_null(&js);
+                                unsafe {
+                                    let _ = wv.ExecuteScript(PCWSTR::from_raw(js_w.as_ptr()), None);
+                                }
+                            }
                         }
-                    }
-                    if let Some(wv) = sender {
-                        inject_cosmetics_into_webview(&wv, &page_url, &state);
+                    } else {
+                        if let Ok(mut w) = state.write() {
+                            if !w.config.custom_rules.contains(&rule) {
+                                w.config.custom_rules.push(rule);
+                                let _ = w.config.save();
+                                let _ = crate::app_core::rebuild_and_persist_engine(&mut w);
+                            }
+                        }
+                        if let Some(wv) = sender {
+                            inject_cosmetics_into_webview(&wv, &page_url, &state);
+                        }
                     }
                     let _ = unsafe {
                         PostMessageW(Some(parent_hwnd), WM_APP_SYNC_CHROME, WPARAM(tab_id as usize), LPARAM(0))

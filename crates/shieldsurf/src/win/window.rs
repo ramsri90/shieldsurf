@@ -1240,6 +1240,16 @@ impl AppWindow {
             }
         };
 
+        if let Some(mode) = std::env::var("SHIELDSURF_VERIFY_PHASE2").ok() {
+            if mode == "1" || mode == "2" {
+                self.run_phase2_verification(&mode);
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                return;
+            }
+        }
+
         // Start a local HTTP test server for real-page adblock, target="_blank", and cookie/storage tests.
         let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
             Ok(l) => l,
@@ -1467,6 +1477,321 @@ impl AppWindow {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+
+    fn run_phase2_verification(&self, mode: &str) {
+        use std::sync::atomic::AtomicBool;
+        let fail = |reason: &str| -> ! {
+            eprintln!("VERIFY_P2_FAIL: {reason}");
+            std::process::exit(1);
+        };
+        let pump_wait = |ms: u64| {
+            let start = std::time::Instant::now();
+            let mut msg = MSG::default();
+            while start.elapsed().as_millis() < ms as u128 {
+                unsafe {
+                    while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                        &mut msg,
+                        None,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                    )
+                    .as_bool()
+                    {
+                        let _ = TranslateMessage(&msg);
+                        let _ = DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        };
+
+        let ws_hit_server = Arc::new(AtomicBool::new(false));
+        let ws_flag = Arc::clone(&ws_hit_server);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap_or_else(|e| fail(&format!("bind failed: {e}")));
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if req.to_ascii_lowercase().contains("upgrade: websocket") || path.starts_with("/ws") {
+                    ws_flag.store(true, Ordering::Relaxed);
+                    let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                let (ct, body) = if path.ends_with(".js") {
+                    ("application/javascript", "window.__tpLoaded = true;".to_string())
+                } else if path.ends_with(".woff2") {
+                    ("font/woff2", "wOF2_dummy".to_string())
+                } else if path.starts_with("/mm") {
+                    (
+                        "text/html; charset=utf-8",
+                        format!(
+                            "<!doctype html><html><head>\
+                             <style>@font-face{{font-family:'TF';src:url('http://localhost:{port}/test.woff2');}}body{{font-family:'TF';}}</style>\
+                             <script src='http://localhost:{port}/thirdparty.js'></script>\
+                             </head><body>MM</body></html>"
+                        ),
+                    )
+                } else if path.starts_with("/proc") {
+                    (
+                        "text/html; charset=utf-8",
+                        "<!doctype html><html><body style='margin:0'>\
+                         <div id='pickme' style='position:fixed;left:10px;top:10px;width:80px;height:40px;background:#333'>PickMe</div>\
+                         <div id='privpick' style='position:fixed;left:10px;top:80px;width:80px;height:40px;background:#444'>PrivPick</div>\
+                         <div class='custom-rule-target'>CustomRule</div>\
+                         <div id='upward_parent'><span>HideMe</span></div>\
+                         <div id='stylebox'>Styled</div>\
+                         <div id='removebox'>Removed</div>\
+                         <ins id='adbox' class='adsbygoogle' style='display:block'>Ad</ins>\
+                         <script src='https://static.ads-twitter.com/uwt.js'></script>\
+                         </body></html>".to_string(),
+                    )
+                } else {
+                    ("text/html; charset=utf-8", "<html><body>OK</body></html>".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let tab = self.tabs.borrow().first().cloned().unwrap_or_else(|| fail("no initial tab"));
+
+        if mode == "2" {
+            // Post-restart verification: check persisted engine rules, element picker rule, custom rule, and downloaded lists!
+            let rules_on_restart = self.shared_state.read().map(|g| g.engine.active_rules_count).unwrap_or(0);
+            tab.navigate(&format!("{base}/proc"), &self.shared_state);
+            pump_wait(900);
+            let pick_disp = tab
+                .eval_script_sync("getComputedStyle(document.getElementById('pickme')).display")
+                .unwrap_or_default();
+            let custom_disp = tab
+                .eval_script_sync("getComputedStyle(document.querySelector('.custom-rule-target')).display")
+                .unwrap_or_default();
+            let priv_disp = tab
+                .eval_script_sync("getComputedStyle(document.getElementById('privpick')).display")
+                .unwrap_or_default();
+            if !pick_disp.contains("none") {
+                fail(&format!("picker rule did not survive restart: {pick_disp}"));
+            }
+            if !custom_disp.contains("none") {
+                fail(&format!("custom rule did not survive restart: {custom_disp}"));
+            }
+            if priv_disp.contains("none") {
+                fail("private picker rule leaked across restart!");
+            }
+            println!(
+                "VERIFY_P2_RESTART rules_on_restart={rules_on_restart} pick_disp={pick_disp} custom_disp={custom_disp} priv_disp={priv_disp}"
+            );
+            return;
+        }
+
+        // Mode 1:
+        // (1) Element Picker in normal window + private window non-persistence
+        tab.navigate(&format!("{base}/proc"), &self.shared_state);
+        pump_wait(800);
+        tab.start_element_picker();
+        pump_wait(150);
+        let _ = tab.eval_script_sync(
+            "(()=>{document.dispatchEvent(new MouseEvent('mousemove',{bubbles:true,clientX:30,clientY:30}));document.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,clientX:30,clientY:30}));})()",
+        );
+        pump_wait(400);
+        let pick_after_click = tab
+            .eval_script_sync("getComputedStyle(document.getElementById('pickme')).display")
+            .unwrap_or_default();
+        if !pick_after_click.contains("none") {
+            fail(&format!("element picker did not hide #pickme: {pick_after_click}"));
+        }
+        tab.reload(&self.shared_state);
+        pump_wait(700);
+        let pick_after_reload = tab
+            .eval_script_sync("getComputedStyle(document.getElementById('pickme')).display")
+            .unwrap_or_default();
+        if !pick_after_reload.contains("none") {
+            fail(&format!("element picker rule did not persist after reload: {pick_after_reload}"));
+        }
+
+        // Private window picker: must hide in-memory, must NOT write to config.json on disk
+        let mgr = self.manager.upgrade().unwrap();
+        let priv_win = mgr.open_window(true, &format!("{base}/proc")).unwrap_or_else(|e| fail(&e));
+        pump_wait(800);
+        let ptab = priv_win.tabs.borrow().first().cloned().unwrap();
+        ptab.start_element_picker();
+        pump_wait(150);
+        let _ = ptab.eval_script_sync(
+            "(()=>{document.dispatchEvent(new MouseEvent('mousemove',{bubbles:true,clientX:30,clientY:95}));document.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,clientX:30,clientY:95}));})()",
+        );
+        pump_wait(400);
+        let priv_pick_disp = ptab
+            .eval_script_sync("getComputedStyle(document.getElementById('privpick')).display")
+            .unwrap_or_default();
+        let cfg_disk = std::fs::read_to_string(crate::config::BrowserConfig::config_path()).unwrap_or_default();
+        if cfg_disk.contains("privpick") {
+            fail("private window element picker rule leaked into config.json on disk!");
+        }
+        unsafe { let _ = DestroyWindow(priv_win.hwnd); }
+        pump_wait(200);
+        println!("VERIFY_P2_PICKER normal_reload={pick_after_reload} private_in_mem={priv_pick_disp} leaked_to_disk=false");
+
+        // (2) Medium Mode & Block Remote Fonts toggle ON -> verify logged, then OFF -> verify allowed
+        if let Ok(mut w) = self.shared_state.write() {
+            w.config.block_third_party_scripts = true;
+            w.config.block_remote_fonts = true;
+        }
+        tab.navigate(&format!("{base}/mm"), &self.shared_state);
+        pump_wait(800);
+        let mm_blocked = self.shared_state.read().map(|g| g.blocked_for_page(tab.id)).unwrap_or_default();
+        let has_3p_script = mm_blocked.recent_blocked.iter().any(|b| b.filter.contains("3p-script"));
+        let has_remote_font = mm_blocked.recent_blocked.iter().any(|b| b.filter.contains("block-remote-font"));
+        if !has_3p_script || !has_remote_font {
+            fail(&format!("Medium Mode / Remote Font not logged: {:?}", mm_blocked.recent_blocked));
+        }
+        if let Ok(mut w) = self.shared_state.write() {
+            w.config.block_third_party_scripts = false;
+            w.config.block_remote_fonts = false;
+        }
+        tab.navigate(&format!("{base}/mm"), &self.shared_state);
+        pump_wait(700);
+        let mm_off = self.shared_state.read().map(|g| g.blocked_for_page(tab.id)).unwrap_or_default();
+        if mm_off.blocked_count != 0 {
+            fail(&format!("expected 0 blocked after toggling MM & Remote Fonts OFF, got {}", mm_off.blocked_count));
+        }
+        println!("VERIFY_P2_MM_FONTS on_blocked={} off_blocked={}", mm_blocked.blocked_count, mm_off.blocked_count);
+
+        // (3) Shields site toggle OFF -> reload (0 blocked), then ON -> reload (>0 blocked)
+        if let Ok(mut w) = self.shared_state.write() {
+            w.config.disabled_shields_hosts.insert("127.0.0.1".to_string());
+        }
+        tab.navigate(&format!("{base}/proc"), &self.shared_state);
+        pump_wait(700);
+        let shields_off_cnt = self.shared_state.read().map(|g| g.blocked_count_for_page(tab.id)).unwrap_or(99);
+        if shields_off_cnt != 0 {
+            fail(&format!("expected 0 blocked when shields disabled for site, got {shields_off_cnt}"));
+        }
+        if let Ok(mut w) = self.shared_state.write() {
+            w.config.disabled_shields_hosts.remove("127.0.0.1");
+        }
+        tab.navigate(&format!("{base}/proc"), &self.shared_state);
+        pump_wait(700);
+        let shields_on_cnt = self.shared_state.read().map(|g| g.blocked_count_for_page(tab.id)).unwrap_or(0);
+        if shields_on_cnt == 0 {
+            fail("expected >0 blocked after re-enabling shields for site");
+        }
+        println!("VERIFY_P2_SITE_TOGGLE off_blocked={shields_off_cnt} on_blocked={shields_on_cnt}");
+
+        // (4) Live filter list download (Peter Lowe's list) -> check rule count before/after
+        let rules_before = self.shared_state.read().map(|g| g.engine.active_rules_count).unwrap_or(0);
+        let plowe_cfg = self.shared_state.read().ok().and_then(|g| {
+            g.config.filter_lists.iter().find(|l| l.id == "peter_lowe" || l.id == "plowe").cloned()
+        });
+        let dl_res = plowe_cfg.as_ref().map(crate::adblock_engine::download_filter_list);
+        let mut rules_after_dl = rules_before;
+        match &dl_res {
+            Some(Ok(cnt)) => {
+                if let Ok(mut w) = self.shared_state.write() {
+                    if let Some(item) = w.config.filter_lists.iter_mut().find(|l| l.id == "peter_lowe" || l.id == "plowe") {
+                        item.enabled = true;
+                        item.rule_count = *cnt;
+                        item.last_updated = Some("verified".to_string());
+                    }
+                    let _ = w.config.save();
+                    rules_after_dl = crate::app_core::rebuild_and_persist_engine(&mut w);
+                }
+            }
+            Some(Err(e)) => {
+                eprintln!("VERIFY_P2_LIVE_DL_WARN: {e}");
+            }
+            None => {
+                eprintln!("VERIFY_P2_LIVE_DL_WARN: peter_lowe list not found in config");
+            }
+        }
+        println!("VERIFY_P2_LIVE_DL rules_before={rules_before} rules_after={rules_after_dl} result={dl_res:?}");
+
+        // (5) Custom rules + (6) Scriptlets & procedural filters (:has-text, :upward, :style, :remove)
+        if let Ok(mut w) = self.shared_state.write() {
+            for r in [
+                "127.0.0.1##.custom-rule-target",
+                "127.0.0.1##+js(set-constant, __shieldTestFlag, 42)",
+                "127.0.0.1##span:has-text(HideMe):upward(1)",
+                "127.0.0.1###stylebox:style(border-left: 7px solid rgb(255, 0, 0) !important)",
+                "127.0.0.1###removebox:remove()",
+                "||127.0.0.1/ws-blocked^$websocket",
+            ] {
+                if !w.config.custom_rules.iter().any(|x| x == r) {
+                    w.config.custom_rules.push(r.to_string());
+                }
+            }
+            let _ = w.config.save();
+            let _ = crate::app_core::rebuild_and_persist_engine(&mut w);
+        }
+        tab.navigate(&format!("{base}/proc"), &self.shared_state);
+        let mut proc_check = String::new();
+        let mut style_ok = false;
+        for _ in 0..20 {
+            pump_wait(250);
+            let raw = tab
+                .eval_script_sync(
+                    "JSON.stringify({custom:getComputedStyle(document.querySelector('.custom-rule-target')).display, flag:window.__shieldTestFlag, upward:getComputedStyle(document.getElementById('upward_parent')).display, style:getComputedStyle(document.getElementById('stylebox')).borderLeftWidth, removed:document.getElementById('removebox')===null})",
+                )
+                .unwrap_or_default();
+            proc_check = serde_json::from_str::<String>(&raw).unwrap_or(raw);
+            style_ok = proc_check
+                .split("\"style\":\"")
+                .nth(1)
+                .and_then(|tail| tail.split('"').next())
+                .and_then(|val| val.trim_end_matches("px").parse::<f64>().ok())
+                .map(|v| (v - 7.0).abs() < 1.5)
+                .unwrap_or(false);
+            if proc_check.contains("\"flag\":42")
+                && proc_check.contains("\"upward\":\"none\"")
+                && style_ok
+                && proc_check.contains("\"removed\":true")
+                && proc_check.contains("\"custom\":\"none\"")
+            {
+                break;
+            }
+        }
+        let cosmetic_dbg = self.shared_state.read().ok().map(|g| {
+            let p = g.cosmetic_for_url_cached(&format!("{base}/proc"));
+            format!("css_len={} script_len={} has_flag={} script_head={}", p.css.len(), p.script.len(), p.script.contains("shieldTestFlag"), &p.script.chars().take(120).collect::<String>())
+        }).unwrap_or_default();
+        if !proc_check.contains("\"flag\":42")
+            || !proc_check.contains("\"upward\":\"none\"")
+            || !style_ok
+            || !proc_check.contains("\"removed\":true")
+            || !proc_check.contains("\"custom\":\"none\"")
+        {
+            fail(&format!("scriptlet/procedural check failed: {proc_check} dbg={cosmetic_dbg}"));
+        }
+        println!("VERIFY_P2_PROC_SCRIPTLET {proc_check} dbg={cosmetic_dbg}");
+
+        // (7) WebSocket test: test whether WebResourceRequested blocks ws://127.0.0.1:{port}/ws-blocked
+        let _ = tab.eval_script_sync(&format!("window.__ws = new WebSocket('ws://127.0.0.1:{port}/ws-blocked');"));
+        pump_wait(500);
+        let ws_reached_server = ws_hit_server.load(Ordering::Relaxed);
+        let ws_blocked_in_engine = self
+            .shared_state
+            .read()
+            .map(|g| g.blocked_for_page(tab.id).recent_blocked.iter().any(|b| b.url.contains("ws-blocked")))
+            .unwrap_or(false);
+        println!(
+            "VERIFY_P2_WEBSOCKET server_received_handshake={ws_reached_server} blocked_by_engine={ws_blocked_in_engine}"
+        );
     }
 
     fn paint(&self, hdc: HDC) {

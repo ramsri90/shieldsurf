@@ -161,6 +161,12 @@ impl BrowserConfig {
 
     #[cfg(windows)]
     pub fn data_dir() -> PathBuf {
+        if let Ok(override_dir) = std::env::var("SHIELDSURF_DATA_DIR") {
+            let trimmed = override_dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             if !local.is_empty() {
                 return PathBuf::from(local).join("shieldsurf");
