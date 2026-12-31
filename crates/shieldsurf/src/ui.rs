@@ -1326,8 +1326,8 @@ fn connect_webview_signals(
         });
     }
 
-    // Password capture message handler
-    {
+    // Password capture message handler (disabled in private tabs)
+    if !is_private {
         let a = Rc::clone(app);
         ucm.connect_script_message_received(Some("shieldPassword"), move |_, res| {
             let raw = res
