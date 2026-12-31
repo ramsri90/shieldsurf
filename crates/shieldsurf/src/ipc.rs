@@ -2,12 +2,41 @@ use crate::adblock_engine::{CosmeticPayload, ShieldEngine};
 use crate::config::BrowserConfig;
 use crate::privacy::{extract_host, maybe_upgrade_https, strip_tracking_params};
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::thread;
+
+/// Platform-independent result of evaluating a network request against the shared engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestDecision {
+    Allow { send_gpc_dnt: bool },
+    Block,
+    Redirect { url: String, send_gpc_dnt: bool },
+}
+
+impl RequestDecision {
+    pub fn to_wire_line(&self) -> String {
+        match self {
+            RequestDecision::Allow { send_gpc_dnt: true } => "A1\n".to_string(),
+            RequestDecision::Allow { send_gpc_dnt: false } => "A\n".to_string(),
+            RequestDecision::Block => "B\n".to_string(),
+            RequestDecision::Redirect {
+                url,
+                send_gpc_dnt: true,
+            } => format!("R\t{url}\n"),
+            RequestDecision::Redirect {
+                url,
+                send_gpc_dnt: false,
+            } => format!("R0\t{url}\n"),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct BlockedItem {
@@ -130,11 +159,13 @@ impl SharedShieldState {
     }
 }
 
+#[cfg(unix)]
 pub fn default_socket_path() -> PathBuf {
     let base = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
     PathBuf::from(base).join(format!("shieldsurf-{}.sock", std::process::id()))
 }
 
+#[cfg(unix)]
 pub fn start_ipc_server(
     socket_path: PathBuf,
     state: Arc<RwLock<SharedShieldState>>,
@@ -158,6 +189,7 @@ pub fn start_ipc_server(
     Ok(())
 }
 
+#[cfg(unix)]
 fn handle_client(stream: UnixStream, state: Arc<RwLock<SharedShieldState>>) {
     let Ok(writer_stream) = stream.try_clone() else {
         return;
@@ -194,20 +226,26 @@ fn is_third_party_host(req_url: &str, page_host: Option<&str>) -> bool {
     !rh.ends_with(&format!(".{ph}")) && !ph.ends_with(&format!(".{rh}"))
 }
 
-pub fn process_request_line(line: &str, state: &Arc<RwLock<SharedShieldState>>) -> String {
-    let mut parts = line.splitn(4, '\t');
-    let page_id: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let res_type = parts.next().unwrap_or("other");
-    let source_uri = parts.next().unwrap_or("");
-    let request_uri = parts.next().unwrap_or("");
-
+pub fn evaluate_request(
+    state: &Arc<RwLock<SharedShieldState>>,
+    page_id: u64,
+    res_type: &str,
+    source_uri: &str,
+    request_uri: &str,
+) -> RequestDecision {
     if request_uri.is_empty() {
-        return "A\n".to_string();
+        return RequestDecision::Allow {
+            send_gpc_dnt: false,
+        };
     }
 
     let guard = match state.read() {
         Ok(g) => g,
-        Err(_) => return "A\n".to_string(),
+        Err(_) => {
+            return RequestDecision::Allow {
+                send_gpc_dnt: false,
+            };
+        }
     };
 
     let page_host = guard
@@ -229,13 +267,12 @@ pub fn process_request_line(line: &str, state: &Arc<RwLock<SharedShieldState>>) 
         if outcome.matched {
             guard.record_blocked(page_id, request_uri, res_type, outcome.filter);
             if let Some(redirect_uri) = outcome.redirect {
-                return if send_gpc {
-                    format!("R\t{redirect_uri}\n")
-                } else {
-                    format!("R0\t{redirect_uri}\n")
+                return RequestDecision::Redirect {
+                    url: redirect_uri,
+                    send_gpc_dnt: send_gpc,
                 };
             }
-            return "B\n".to_string();
+            return RequestDecision::Block;
         }
 
         if let Some(rewritten_by_rule) = outcome.rewritten_url {
@@ -253,7 +290,7 @@ pub fn process_request_line(line: &str, state: &Arc<RwLock<SharedShieldState>>) 
                 res_type,
                 Some("uBO Medium Mode: 3p-script".to_string()),
             );
-            return "B\n".to_string();
+            return RequestDecision::Block;
         }
         if block_remote_fonts
             && res_type == "font"
@@ -265,7 +302,7 @@ pub fn process_request_line(line: &str, state: &Arc<RwLock<SharedShieldState>>) 
                 res_type,
                 Some("uBO: block-remote-font".to_string()),
             );
-            return "B\n".to_string();
+            return RequestDecision::Block;
         }
     }
 
@@ -284,18 +321,25 @@ pub fn process_request_line(line: &str, state: &Arc<RwLock<SharedShieldState>>) 
     }
 
     if let Some(new_uri) = rewritten {
-        return if send_gpc {
-            format!("R\t{new_uri}\n")
-        } else {
-            format!("R0\t{new_uri}\n")
+        return RequestDecision::Redirect {
+            url: new_uri,
+            send_gpc_dnt: send_gpc,
         };
     }
 
-    if send_gpc {
-        "A1\n".to_string()
-    } else {
-        "A\n".to_string()
+    RequestDecision::Allow {
+        send_gpc_dnt: send_gpc,
     }
+}
+
+pub fn process_request_line(line: &str, state: &Arc<RwLock<SharedShieldState>>) -> String {
+    let mut parts = line.splitn(4, '\t');
+    let page_id: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let res_type = parts.next().unwrap_or("other");
+    let source_uri = parts.next().unwrap_or("");
+    let request_uri = parts.next().unwrap_or("");
+
+    evaluate_request(state, page_id, res_type, source_uri, request_uri).to_wire_line()
 }
 
 #[cfg(test)]

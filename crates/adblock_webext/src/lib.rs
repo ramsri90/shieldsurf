@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::io::{BufRead, BufReader, Write};

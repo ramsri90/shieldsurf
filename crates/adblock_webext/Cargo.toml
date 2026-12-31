@@ -7,10 +7,10 @@ description = "WebKit2GTK 4.1 WebExtension for ShieldSurf zero-duplication Brave
 [lib]
 crate-type = ["cdylib"]
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
 glib-sys = "0.22"
 gobject-sys = "0.22"
 libc = "0.2"
 
-[build-dependencies]
+[target.'cfg(unix)'.build-dependencies]
 pkg-config = "0.3"
