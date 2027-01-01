@@ -36,17 +36,20 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetAncestor, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BN_CLICKED, BS_OWNERDRAW,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EC_LEFTMARGIN, EC_RIGHTMARGIN, EN_KILLFOCUS,
-    EN_SETFOCUS, ES_AUTOHSCROLL, ES_LEFT, GA_ROOT, GWLP_USERDATA, HMENU, IDC_ARROW, MF_SEPARATOR,
-    MF_STRING, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer, LoadCursorW, MoveWindow,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BN_CLICKED,
+    BS_OWNERDRAW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EC_LEFTMARGIN,
+    EC_RIGHTMARGIN, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_LEFT, GA_ROOT, GWLP_USERDATA,
+    HMENU, IDC_ARROW, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW,
-    WM_CHAR, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
-    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    WM_CHAR, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN,
+    WM_TIMER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::config::{BrowserConfig, SearchEngine};
@@ -54,13 +57,15 @@ use crate::ipc::SharedShieldState;
 use crate::win::runtime::{show_message_box, wide_null};
 use crate::win::webview::{
     is_key_down, ShortcutAction, TabWebView, WM_APP_NEW_WINDOW, WM_APP_SEARCH_ENGINE_CHANGED,
-    WM_APP_SHORTCUT, WM_APP_SYNC_CHROME,
+    WM_APP_SHORTCUT, WM_APP_SYNC_CHROME, WM_APP_ZOOM_CHANGED, WM_APP_ZOOM_HIDE,
 };
 
 const WINDOW_CLASS_NAME: &str = "ShieldSurfMainWindow";
+const ZOOM_POPUP_CLASS_NAME: &str = "ShieldSurfZoomPopup";
 const OMNIBOX_SUBCLASS_ID: usize = 1;
 const SMOKE_TIMER_ID: usize = 1001;
 const AUTO_SLEEP_TIMER_ID: usize = 1002;
+const ZOOM_POPUP_TIMER_ID: usize = 1003;
 
 const ID_BTN_BACK: u16 = 101;
 const ID_BTN_FORWARD: u16 = 102;
@@ -565,6 +570,15 @@ pub struct AppWindow {
     auto_sleep_timer_armed: Cell<bool>,
     /// Tab index that was right-clicked (for tab context menu).
     ctx_menu_tab: Cell<Option<usize>>,
+    /// Non-activating zoom popup owned by this window.
+    zoom_popup_hwnd: RefCell<Option<HWND>>,
+    zoom_popup_percent: Cell<i32>,
+    /// Tab whose next ZoomFactorChanged should not raise the popup (sleep/wake restore).
+    zoom_popup_silent_tab: Cell<Option<u64>>,
+    zoom_popup_mouse_over: Cell<bool>,
+    zoom_popup_hover: Cell<i32>,
+    zoom_popup_tracking: Cell<bool>,
+    zoom_popup_last_interaction: Cell<Instant>,
 }
 
 impl AppWindow {
@@ -694,6 +708,13 @@ impl AppWindow {
             tab_last_activity: RefCell::new(Vec::new()),
             auto_sleep_timer_armed: Cell::new(false),
             ctx_menu_tab: Cell::new(None),
+            zoom_popup_hwnd: RefCell::new(None),
+            zoom_popup_percent: Cell::new(100),
+            zoom_popup_silent_tab: Cell::new(None),
+            zoom_popup_mouse_over: Cell::new(false),
+            zoom_popup_hover: Cell::new(-1),
+            zoom_popup_tracking: Cell::new(false),
+            zoom_popup_last_interaction: Cell::new(Instant::now()),
         });
 
         let raw_ptr = Rc::into_raw(Rc::clone(&app)) as isize;
@@ -1012,6 +1033,7 @@ impl AppWindow {
             return Ok(());
         }
 
+        self.hide_zoom_popup();
         let prev = self.tabs.borrow().get(self.active_index.get()).cloned();
         if let Some(prev) = prev {
             prev.set_visible(false);
@@ -1072,6 +1094,7 @@ impl AppWindow {
             self.note_tab_activity(idx);
             return;
         }
+        self.hide_zoom_popup();
         if let Some(old) = old {
             old.set_visible(false);
         }
@@ -1088,6 +1111,7 @@ impl AppWindow {
     }
 
     fn close_tab(&self, idx: usize) {
+        self.hide_zoom_popup();
         let mut removed = {
             let mut tabs = self.tabs.borrow_mut();
             if idx >= tabs.len() {
@@ -1278,9 +1302,14 @@ impl AppWindow {
         if !tab.is_sleeping.get() {
             return;
         }
+        self.hide_zoom_popup();
         let url = tab.meta.borrow().url.clone();
         let is_private = tab.is_private;
         let tab_id = tab.id;
+        let saved_zoom = tab.meta.borrow().zoom_factor;
+        if (saved_zoom - 1.0).abs() > 0.01 {
+            self.zoom_popup_silent_tab.set(Some(tab_id));
+        }
 
         // Remove the sleeping tab and create a fresh one at the same position
         let mut removed = None;
@@ -1309,8 +1338,12 @@ impl AppWindow {
             &self.shared_state,
         ) {
             Ok(new_tab) => {
-                let mut tabs = self.tabs.borrow_mut();
-                tabs.insert(idx, new_tab);
+                {
+                    let mut tabs = self.tabs.borrow_mut();
+                    tabs.insert(idx, new_tab.clone());
+                }
+                // Restore saved zoom factor so it survives sleep/wake.
+                let _ = new_tab.set_zoom_factor(saved_zoom);
                 // Update idle tracking for the woken tab
                 {
                     let mut activities = self.tab_last_activity.borrow_mut();
@@ -1323,6 +1356,7 @@ impl AppWindow {
                 self.invalidate_chrome();
             }
             Err(err) => {
+                self.zoom_popup_silent_tab.set(None);
                 show_message_box(
                     Some(self.hwnd),
                     "Failed to Wake Tab",
@@ -1539,8 +1573,13 @@ impl AppWindow {
                 }
             }
             ShortcutAction::ZoomIn | ShortcutAction::ZoomOut | ShortcutAction::ZoomReset => {
-                if let Some(tab) = self.tabs.borrow().get(self.active_index.get()).cloned() {
-                    let _ = tab.adjust_zoom(action);
+                self.zoom_popup_silent_tab.set(None);
+                let idx = self.active_index.get();
+                if let Some(tab) = self.tabs.borrow().get(idx).cloned() {
+                    if let Ok(factor) = tab.adjust_zoom(action) {
+                        self.note_tab_activity(idx);
+                        self.show_zoom_popup((factor * 100.0).round() as i32);
+                    }
                 }
             }
             ShortcutAction::DevTools => {
@@ -3099,10 +3138,298 @@ impl AppWindow {
         }
         self.layout_chrome();
         self.invalidate_chrome();
+        let popup = *self.zoom_popup_hwnd.borrow();
+        if let Some(popup) = popup {
+            if !popup.is_invalid() && unsafe { IsWindowVisible(popup).as_bool() } {
+                let pct = self.zoom_popup_percent.get();
+                self.show_zoom_popup(pct);
+            }
+        }
+    }
+
+    /// Registers the zoom popup class once per process.
+    fn ensure_zoom_popup_class(&self) -> Result<(), String> {
+        let hmodule = unsafe { GetModuleHandleW(None) }.map_err(|e| e.message())?;
+        let hinstance = HINSTANCE::from(hmodule);
+        let class_w = wide_null(ZOOM_POPUP_CLASS_NAME);
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(zoom_popup_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: Default::default(),
+            hCursor: cursor,
+            hbrBackground: Default::default(),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: PCWSTR::from_raw(class_w.as_ptr()),
+            hIconSm: Default::default(),
+        };
+        let atom = unsafe { RegisterClassExW(&wc) };
+        if atom == 0 {
+            let err = windows::core::Error::from_win32();
+            // 1410 = ERROR_CLASS_ALREADY_EXISTS
+            if err.code().0 as u32 != 0x8007_0582 {
+                return Err(format!("RegisterClassExW(zoom popup) failed: {}", err.message()));
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_zoom_popup(&self) -> Option<HWND> {
+        if let Some(h) = *self.zoom_popup_hwnd.borrow() {
+            if !h.is_invalid() {
+                return Some(h);
+            }
+        }
+        if self.ensure_zoom_popup_class().is_err() {
+            return None;
+        }
+        let hmodule = unsafe { GetModuleHandleW(None) }.ok()?;
+        let hinstance = HINSTANCE::from(hmodule);
+        let class_w = wide_null(ZOOM_POPUP_CLASS_NAME);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR::from_raw(class_w.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                scale_dpi(208, self.dpi.get()),
+                scale_dpi(40, self.dpi.get()),
+                Some(self.hwnd),
+                None,
+                Some(hinstance),
+                Some(self as *const AppWindow as *mut c_void),
+            )
+        }
+        .ok()?;
+        *self.zoom_popup_hwnd.borrow_mut() = Some(hwnd);
+        Some(hwnd)
+    }
+
+    fn reposition_zoom_popup(&self) {
+        let popup = *self.zoom_popup_hwnd.borrow();
+        let Some(popup) = popup else {
+            return;
+        };
+        if popup.is_invalid() || !unsafe { IsWindowVisible(popup).as_bool() } {
+            return;
+        }
+        let pct = self.zoom_popup_percent.get();
+        self.show_zoom_popup(pct);
+    }
+
+    fn show_zoom_popup(&self, percent: i32) {
+        let Some(popup) = self.ensure_zoom_popup() else {
+            return;
+        };
+        self.zoom_popup_percent.set(percent);
+        let dpi = self.dpi.get();
+        let w = scale_dpi(208, dpi);
+        let h = scale_dpi(40, dpi);
+        let btn_shield = self.controls.borrow().as_ref().map(|c| c.btn_shield);
+        let mut shield_rect = RECT::default();
+        let mut main_rect = RECT::default();
+        unsafe {
+            if let Some(btn) = btn_shield {
+                let _ = GetWindowRect(btn, &mut shield_rect);
+            }
+            let _ = GetWindowRect(self.hwnd, &mut main_rect);
+        }
+        // Anchor just below the Shields button, clamped to the main window bounds.
+        let mut x = shield_rect.left + (shield_rect.right - shield_rect.left - w) / 2;
+        let y = shield_rect.bottom + scale_dpi(6, dpi);
+        if x < main_rect.left {
+            x = main_rect.left + scale_dpi(6, dpi);
+        }
+        if x + w > main_rect.right {
+            x = main_rect.right - w - scale_dpi(6, dpi);
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                popup,
+                None,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(Some(popup), None, true);
+            let _ = SetTimer(Some(self.hwnd), ZOOM_POPUP_TIMER_ID, 250, None);
+        }
+        self.zoom_popup_last_interaction.set(Instant::now());
+    }
+
+    fn hide_zoom_popup(&self) {
+        let popup = *self.zoom_popup_hwnd.borrow();
+        if let Some(popup) = popup {
+            if !popup.is_invalid() {
+                unsafe {
+                    let _ = ShowWindow(popup, SW_HIDE);
+                }
+            }
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), ZOOM_POPUP_TIMER_ID);
+        }
+        self.zoom_popup_mouse_over.set(false);
+        self.zoom_popup_hover.set(-1);
+    }
+
+    fn destroy_zoom_popup(&self) {
+        let popup = self.zoom_popup_hwnd.borrow_mut().take();
+        if let Some(popup) = popup {
+            if !popup.is_invalid() {
+                unsafe {
+                    let _ = DestroyWindow(popup);
+                }
+            }
+        }
+    }
+
+    fn note_zoom_popup_interaction(&self) {
+        self.zoom_popup_last_interaction.set(Instant::now());
+    }
+
+    fn check_zoom_popup_timeout(&self) {
+        if self.zoom_popup_mouse_over.get() {
+            return;
+        }
+        if self.zoom_popup_last_interaction.get().elapsed().as_millis() >= 3000 {
+            self.hide_zoom_popup();
+        }
+    }
+
+    fn zoom_popup_zone(&self, x: i32, y: i32) -> i32 {
+        let dpi = self.dpi.get();
+        if y < scale_dpi(6, dpi) || y > scale_dpi(34, dpi) {
+            return -1;
+        }
+        let minus = scale_dpi(6, dpi)..scale_dpi(38, dpi);
+        let plus = scale_dpi(106, dpi)..scale_dpi(138, dpi);
+        let reset = scale_dpi(144, dpi)..scale_dpi(202, dpi);
+        if minus.contains(&x) {
+            0
+        } else if plus.contains(&x) {
+            1
+        } else if reset.contains(&x) {
+            2
+        } else {
+            -1
+        }
+    }
+
+    fn handle_zoom_popup_click(&self, zone: i32) {
+        self.note_zoom_popup_interaction();
+        match zone {
+            0 => self.handle_shortcut(ShortcutAction::ZoomOut),
+            1 => self.handle_shortcut(ShortcutAction::ZoomIn),
+            2 => self.handle_shortcut(ShortcutAction::ZoomReset),
+            _ => {}
+        }
+        // Keep the number live even if ZoomFactorChanged is delayed.
+        if let Some(tab) = self.tabs.borrow().get(self.active_index.get()).cloned() {
+            let pct = (tab.meta.borrow().zoom_factor * 100.0).round() as i32;
+            self.zoom_popup_percent.set(pct);
+        }
+        if let Some(popup) = *self.zoom_popup_hwnd.borrow() {
+            unsafe {
+                let _ = InvalidateRect(Some(popup), None, true);
+            }
+        }
+    }
+
+    fn paint_zoom_popup(&self, hdc: HDC) {
+        let dpi = self.dpi.get();
+        let w = scale_dpi(208, dpi);
+        let h = scale_dpi(40, dpi);
+        unsafe {
+            let bg = CreateSolidBrush(COLOR_TOOLBAR);
+            let border = CreateSolidBrush(COLOR_BORDER);
+            let btn_bg = CreateSolidBrush(COLOR_OMNIBOX_BG);
+            let btn_hover = CreateSolidBrush(COLOR_BTN_PRESSED);
+            FillRect(hdc, &RECT { left: 0, top: 0, right: w, bottom: h }, border);
+            FillRect(
+                hdc,
+                &RECT {
+                    left: 1,
+                    top: 1,
+                    right: w - 1,
+                    bottom: h - 1,
+                },
+                bg,
+            );
+            let hover = self.zoom_popup_hover.get();
+            let zones = [
+                (scale_dpi(6, dpi), scale_dpi(38, dpi)),
+                (scale_dpi(106, dpi), scale_dpi(138, dpi)),
+                (scale_dpi(144, dpi), scale_dpi(202, dpi)),
+            ];
+            for (i, (left, right)) in zones.iter().enumerate() {
+                let rect = RECT {
+                    left: *left,
+                    top: scale_dpi(6, dpi),
+                    right: *right,
+                    bottom: scale_dpi(34, dpi),
+                };
+                FillRect(hdc, &rect, if hover == i as i32 { btn_hover } else { btn_bg });
+            }
+            let gdi = self.gdi.borrow();
+            let font = gdi.icon_font;
+            let old_font = SelectObject(hdc, HGDIOBJ::from(font));
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COLOR_TEXT);
+            let labels = [
+                (wide_null("\u{2212}"), zones[0].0, zones[0].1),
+                (wide_null("+"), zones[1].0, zones[1].1),
+                (wide_null("Reset"), zones[2].0, zones[2].1),
+            ];
+            for (text, left, right) in &labels {
+                let mut rc = RECT {
+                    left: *left,
+                    top: scale_dpi(6, dpi),
+                    right: *right,
+                    bottom: scale_dpi(34, dpi),
+                };
+                let mut buf: Vec<u16> = text.iter().copied().take_while(|c| *c != 0).collect();
+                DrawTextW(
+                    hdc,
+                    &mut buf,
+                    &mut rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+            let pct_text = format!("{}%", self.zoom_popup_percent.get());
+            let mut pct_u16: Vec<u16> = pct_text.encode_utf16().collect();
+            let mut pct_rc = RECT {
+                left: scale_dpi(42, dpi),
+                top: scale_dpi(6, dpi),
+                right: scale_dpi(102, dpi),
+                bottom: scale_dpi(34, dpi),
+            };
+            DrawTextW(
+                hdc,
+                &mut pct_u16,
+                &mut pct_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let _ = SelectObject(hdc, old_font);
+            let _ = DeleteObject(HGDIOBJ::from(btn_hover));
+            let _ = DeleteObject(HGDIOBJ::from(btn_bg));
+            let _ = DeleteObject(HGDIOBJ::from(border));
+            let _ = DeleteObject(HGDIOBJ::from(bg));
+        }
     }
 
     fn on_destroy(&self) {
         self.destroyed.set(true);
+        self.destroy_zoom_popup();
         if self.smoke_timer_active.replace(false) {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), SMOKE_TIMER_ID);
@@ -3193,6 +3520,98 @@ unsafe extern "system" fn omnibox_subclass_proc(
     DefSubclassProc(hwnd, umsg, wparam, lparam)
 }
 
+unsafe extern "system" fn zoom_popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCCREATE => {
+            let cs = lparam.0 as *const CREATESTRUCTW;
+            if !cs.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
+            }
+            LRESULT(1)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if ptr != 0 {
+                let app = &*(ptr as *const AppWindow);
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                app.paint_zoom_popup(hdc);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if ptr != 0 {
+                let app = &*(ptr as *const AppWindow);
+                let zone = app.zoom_popup_zone(lparam_x(lparam), lparam_y(lparam));
+                if app.zoom_popup_hover.replace(zone) != zone {
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                }
+                app.zoom_popup_mouse_over.set(true);
+                app.note_zoom_popup_interaction();
+                if !app.zoom_popup_tracking.replace(true) {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if ptr != 0 {
+                let app = &*(ptr as *const AppWindow);
+                app.zoom_popup_tracking.set(false);
+                app.zoom_popup_mouse_over.set(false);
+                if app.zoom_popup_hover.replace(-1) != -1 {
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                }
+                app.note_zoom_popup_interaction();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if ptr != 0 && msg == WM_LBUTTONUP {
+                let app = &*(ptr as *const AppWindow);
+                let zone = app.zoom_popup_zone(lparam_x(lparam), lparam_y(lparam));
+                if zone >= 0 {
+                    app.handle_zoom_popup_click(zone);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 == VK_ESCAPE.0 as usize {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                if ptr != 0 {
+                    let app = &*(ptr as *const AppWindow);
+                    app.hide_zoom_popup();
+                }
+                return LRESULT(0);
+            }
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 unsafe extern "system" fn main_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -3217,6 +3636,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_SIZE => {
             app.layout_chrome();
             app.invalidate_chrome();
+            app.reposition_zoom_popup();
             LRESULT(0)
         }
         WM_MOVE => {
@@ -3224,6 +3644,7 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(tab) = active {
                 tab.notify_parent_window_position_changed();
             }
+            app.reposition_zoom_popup();
             LRESULT(0)
         }
         WM_SETFOCUS => {
@@ -3343,6 +3764,7 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            app.hide_zoom_popup();
             app.handle_left_click(lparam_x(lparam), lparam_y(lparam));
             LRESULT(0)
         }
@@ -3355,6 +3777,28 @@ unsafe extern "system" fn main_wnd_proc(
         WM_MBUTTONUP => {
             app.handle_middle_click(lparam_x(lparam), lparam_y(lparam));
             LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let ctrl = is_key_down(VK_CONTROL.0 as i32);
+            if ctrl {
+                let delta = hiword(wparam.0) as i16;
+                let action = if delta > 0 {
+                    ShortcutAction::ZoomIn
+                } else if delta < 0 {
+                    ShortcutAction::ZoomOut
+                } else {
+                    return LRESULT(0);
+                };
+                app.handle_shortcut(action);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if wparam.0 == VK_ESCAPE.0 as usize {
+                app.hide_zoom_popup();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_APP_SYNC_CHROME => {
             app.sync_chrome(false);
@@ -3370,6 +3814,24 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_APP_NEW_WINDOW => {
             app.drain_pending_new_windows();
+            LRESULT(0)
+        }
+        WM_APP_ZOOM_CHANGED => {
+            let tab_id = wparam.0 as u64;
+            let percent = lparam.0 as i32;
+            if app.zoom_popup_silent_tab.get() == Some(tab_id) {
+                app.zoom_popup_silent_tab.set(None);
+                return LRESULT(0);
+            }
+            let active_id = app.tabs.borrow().get(app.active_index.get()).map(|t| t.id);
+            if active_id == Some(tab_id) {
+                app.note_tab_activity(app.active_index.get());
+                app.show_zoom_popup(percent);
+            }
+            LRESULT(0)
+        }
+        WM_APP_ZOOM_HIDE => {
+            app.hide_zoom_popup();
             LRESULT(0)
         }
         WM_APP_SHORTCUT => {
@@ -3391,6 +3853,10 @@ unsafe extern "system" fn main_wnd_proc(
             }
             if wparam.0 == AUTO_SLEEP_TIMER_ID {
                 app.check_auto_sleep();
+                return LRESULT(0);
+            }
+            if wparam.0 == ZOOM_POPUP_TIMER_ID {
+                app.check_zoom_popup_timeout();
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)

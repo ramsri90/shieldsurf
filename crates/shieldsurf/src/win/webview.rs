@@ -17,12 +17,13 @@ use webview2_com::{
     ExecuteScriptCompletedHandler, FindStartCompletedHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+    ZoomFactorChangedEventHandler,
 };
 use windows::core::{BOOL, Error as WinError, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_0, VK_ADD, VK_A, VK_CONTROL, VK_F, VK_F12, VK_F5, VK_L, VK_N, VK_NUMPAD0,
-    VK_OEM_MINUS, VK_OEM_PLUS, VK_R, VK_SHIFT, VK_S, VK_SUBTRACT, VK_T, VK_TAB, VK_W,
+    GetKeyState, VK_0, VK_ADD, VK_A, VK_CONTROL, VK_ESCAPE, VK_F, VK_F12, VK_F5, VK_L, VK_N,
+    VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_R, VK_SHIFT, VK_S, VK_SUBTRACT, VK_T, VK_TAB, VK_W,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -38,6 +39,8 @@ pub const WM_APP_SYNC_CHROME: u32 = WM_APP + 1;
 pub const WM_APP_NEW_WINDOW: u32 = WM_APP + 2;
 pub const WM_APP_SHORTCUT: u32 = WM_APP + 3;
 pub const WM_APP_SEARCH_ENGINE_CHANGED: u32 = WM_APP + 4;
+pub const WM_APP_ZOOM_CHANGED: u32 = WM_APP + 5;
+pub const WM_APP_ZOOM_HIDE: u32 = WM_APP + 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -131,6 +134,7 @@ struct EventTokens {
     accelerator_key_pressed: i64,
     web_resource_requested: i64,
     web_message_received: i64,
+    zoom_factor_changed: i64,
 }
 
 struct TabCloseGuard {
@@ -176,6 +180,11 @@ impl TabCloseGuard {
                 let _ = self
                     .webview
                     .remove_WebMessageReceived(tokens.web_message_received);
+            }
+            if tokens.zoom_factor_changed != 0 {
+                let _ = self
+                    .controller
+                    .remove_ZoomFactorChanged(tokens.zoom_factor_changed);
             }
             let _ = self.controller.SetIsVisible(false);
             let _ = self.controller.Close();
@@ -631,9 +640,7 @@ impl TabWebView {
             ShortcutAction::ZoomReset => 1.0,
             _ => current,
         };
-        unsafe { self.controller.SetZoomFactor(next) }
-            .map_err(|e| format!("SetZoomFactor failed: {}", e.message()))?;
-        Ok(next)
+        self.set_zoom_factor(next)
     }
 
     pub fn zoom_factor(&self) -> Result<f64, String> {
@@ -641,6 +648,15 @@ impl TabWebView {
         unsafe { self.controller.ZoomFactor(&mut current) }
             .map_err(|e| format!("ZoomFactor failed: {}", e.message()))?;
         Ok(current)
+    }
+
+    /// Sets the zoom factor on the WebView2 controller and updates the cached value.
+    pub fn set_zoom_factor(&self, factor: f64) -> Result<f64, String> {
+        let factor = factor.clamp(0.4, 3.0);
+        unsafe { self.controller.SetZoomFactor(factor) }
+            .map_err(|e| format!("SetZoomFactor failed: {}", e.message()))?;
+        self.meta.borrow_mut().zoom_factor = factor;
+        Ok(factor)
     }
 
     pub fn open_dev_tools(&self) -> Result<(), String> {
@@ -1222,12 +1238,44 @@ fn register_event_handlers(
                         LPARAM(0),
                     )
                 };
+            } else if vk == VK_ESCAPE.0 as u32 && !ctrl && !shift {
+                let _ = unsafe {
+                    PostMessageW(Some(parent_hwnd), WM_APP_ZOOM_HIDE, WPARAM(0), LPARAM(0))
+                };
             }
             Ok(())
         }));
         let mut token = 0i64;
         if unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut token) }.is_ok() {
             tokens.accelerator_key_pressed = token;
+        }
+    }
+
+    // ZoomFactorChanged -> notify window to show/update zoom popup.
+    {
+        let meta = Rc::clone(meta);
+        let handler = ZoomFactorChangedEventHandler::create(Box::new(move |sender, _args| {
+            let Some(ctrl) = sender else {
+                return Ok(());
+            };
+            let mut factor = 1.0f64;
+            if unsafe { ctrl.ZoomFactor(&mut factor) }.is_ok() {
+                meta.borrow_mut().zoom_factor = factor;
+                let hundredths = (factor * 100.0).round() as i32;
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(parent_hwnd),
+                        WM_APP_ZOOM_CHANGED,
+                        WPARAM(tab_id as usize),
+                        LPARAM(hundredths as isize),
+                    )
+                };
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        if unsafe { controller.add_ZoomFactorChanged(&handler, &mut token) }.is_ok() {
+            tokens.zoom_factor_changed = token;
         }
     }
 }

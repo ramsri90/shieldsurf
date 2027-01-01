@@ -17,6 +17,8 @@ pub struct TabMeta {
     pub last_active: Instant,
     pub history_stack: Vec<String>,
     pub history_index: usize,
+    /// Per-tab zoom factor (1.0 = 100%). Windows-only UI reads/apply it.
+    pub zoom_factor: f64,
 }
 
 impl TabMeta {
@@ -42,6 +44,7 @@ impl TabMeta {
             last_active: Instant::now(),
             history_stack: vec![url.to_string()],
             history_index: 0,
+            zoom_factor: 1.0,
         }
     }
 
