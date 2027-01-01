@@ -3,46 +3,6 @@ use crate::config::FilterListConfig;
 pub fn default_filter_lists() -> Vec<FilterListConfig> {
     vec![
         FilterListConfig {
-            id: "ublock_filters".to_string(),
-            name: "uBlock Origin – Filters".to_string(),
-            url: "https://ublockorigin.github.io/uAssets/filters/filters.txt".to_string(),
-            enabled: true,
-            rule_count: 0,
-            last_updated: None,
-        },
-        FilterListConfig {
-            id: "ublock_privacy".to_string(),
-            name: "uBlock Origin – Privacy".to_string(),
-            url: "https://ublockorigin.github.io/uAssets/filters/privacy.txt".to_string(),
-            enabled: true,
-            rule_count: 0,
-            last_updated: None,
-        },
-        FilterListConfig {
-            id: "ublock_badware".to_string(),
-            name: "uBlock Origin – Badware Risks".to_string(),
-            url: "https://ublockorigin.github.io/uAssets/filters/badware.txt".to_string(),
-            enabled: true,
-            rule_count: 0,
-            last_updated: None,
-        },
-        FilterListConfig {
-            id: "ublock_quick_fixes".to_string(),
-            name: "uBlock Origin – Quick Fixes".to_string(),
-            url: "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt".to_string(),
-            enabled: true,
-            rule_count: 0,
-            last_updated: None,
-        },
-        FilterListConfig {
-            id: "ublock_unbreak".to_string(),
-            name: "uBlock Origin – Unbreak".to_string(),
-            url: "https://ublockorigin.github.io/uAssets/filters/unbreak.txt".to_string(),
-            enabled: true,
-            rule_count: 0,
-            last_updated: None,
-        },
-        FilterListConfig {
             id: "easylist".to_string(),
             name: "EasyList (Ads)".to_string(),
             url: "https://easylist.to/easylist/easylist.txt".to_string(),
@@ -72,7 +32,7 @@ pub fn default_filter_lists() -> Vec<FilterListConfig> {
 /// Built-in baseline uBlock Origin / EasyList ruleset bundled directly in the binary
 /// so network blocking, $redirect=noopjs, cosmetic hiding, and +js() scriptlets work
 /// immediately offline with minimal memory overhead.
-pub const BUNDLED_BASELINE_RULES: &str = r#"! Title: ShieldSurf Built-in uBlock Origin Compatible Baseline
+pub const BUNDLED_BASELINE_RULES: &str = r#"! Title: ShieldSurf Built-in Baseline
 ! Network Ad, Redirect & Tracker Rules (uBO / ABP syntax)
 ||pagead2.googlesyndication.com/pagead/js/adsbygoogle.js$script,redirect=noopjs
 ||googletagmanager.com/gtm.js$script,redirect=noopjs

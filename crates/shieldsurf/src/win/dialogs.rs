@@ -667,7 +667,7 @@ pub fn show_shield_dialog(
     y += row_h + scale(2, dpi);
 
     let chk_3p_scripts = create_child(
-        hinstance, dlg, "BUTTON", "Block 3rd-Party Scripts (uBO Medium Mode)",
+        hinstance, dlg, "BUTTON", "Block 3rd-Party Scripts",
         WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP, WINDOW_EX_STYLE(0),
         pad, y, cw, row_h, ID_SHIELD_3P_SCRIPTS, font,
     );
@@ -717,14 +717,9 @@ pub fn show_shield_dialog(
     let btn_h = scale(28, dpi);
     let half_w = (cw - scale(8, dpi)) / 2;
     create_child(
-        hinstance, dlg, "BUTTON", "Block Element on Page (uBO Picker)",
-        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP, WINDOW_EX_STYLE(0),
-        pad, y, half_w, btn_h, ID_SHIELD_PICKER, font,
-    );
-    create_child(
         hinstance, dlg, "BUTTON", "Filter Lists & Settings...",
         WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP, WINDOW_EX_STYLE(0),
-        pad + half_w + scale(8, dpi), y, half_w, btn_h, ID_SHIELD_LISTS, font,
+        pad, y, cw, btn_h, ID_SHIELD_LISTS, font,
     );
     y += btn_h + scale(10, dpi);
 
@@ -1086,7 +1081,7 @@ pub fn show_filter_lists_dialog(parent: HWND, shared_state: Arc<RwLock<SharedShi
     y += btn_h + scale(12, dpi);
 
     create_child(
-        hinstance, dlg, "STATIC", "Custom uBlock Origin Rules (one per line):",
+        hinstance, dlg, "STATIC", "Custom Filter Rules (one per line):",
         WINDOW_STYLE(0), WINDOW_EX_STYLE(0),
         pad, y, cw, scale(18, dpi), 0, bold_font,
     );
@@ -1108,7 +1103,7 @@ pub fn show_filter_lists_dialog(parent: HWND, shared_state: Arc<RwLock<SharedShi
 
     let third_w = (cw - scale(16, dpi)) / 3;
     create_child(
-        hinstance, dlg, "BUTTON", "Import uBlock .txt...",
+        hinstance, dlg, "BUTTON", "Import filter .txt...",
         WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP, WINDOW_EX_STYLE(0),
         pad, y, third_w, btn_h, ID_LISTS_IMPORT, font,
     );
@@ -1164,7 +1159,7 @@ fn pick_txt_file(owner: HWND) -> Option<std::path::PathBuf> {
     opts |= FOS_FILEMUSTEXIST;
     let _ = unsafe { dialog.SetOptions(opts) };
 
-    let name_w = wide_null("uBlock Filter Lists (*.txt)");
+    let name_w = wide_null("Filter Lists (*.txt)");
     let spec_w = wide_null("*.txt");
     let filters = [COMDLG_FILTERSPEC {
         pszName: PCWSTR::from_raw(name_w.as_ptr()),

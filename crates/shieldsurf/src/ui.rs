@@ -13,7 +13,6 @@ use crate::tab::{
     apply_cosmetic_filtering, build_low_memory_settings, build_sleeping_placeholder,
     create_webview_for_tab, handle_load_event_update, TabRecord,
 };
-use crate::ubo_resources::element_picker_script;
 use gdk::keys::constants as keys;
 use gtk::prelude::*;
 use std::cell::RefCell;
@@ -562,7 +561,7 @@ pub fn launch_browser(
     shield_btn.add(&shield_box);
     shield_btn.set_relief(gtk::ReliefStyle::None);
     shield_btn.style_context().add_class("shield-btn");
-    shield_btn.set_tooltip_text(Some("Shields & uBlock Origin Engine"));
+    shield_btn.set_tooltip_text(Some("Shields & Ad Blocking"));
 
     let mem_btn = gtk::Button::with_label("-- MB");
     mem_btn.set_relief(gtk::ReliefStyle::None);
@@ -773,7 +772,8 @@ pub fn launch_browser(
             let engine = {
                 let b = a.borrow();
                 let is_private = b.active_tab().map(|t| t.is_private).unwrap_or(false);
-                b.state.read().unwrap().config.search_engine_for(is_private)
+                let engine = b.state.read().unwrap().config.search_engine_for(is_private);
+                engine
             };
             let resolved = resolve_omnibox_input(&text, engine);
             navigate_active(&a, &resolved);
@@ -1327,9 +1327,14 @@ fn connect_webview_signals(
     }
 
     // Password capture message handler (disabled in private tabs)
+    let is_private = app.borrow().tabs.iter().any(|t| t.id == tab_id && t.is_private);
+    // New tabs are not in `tabs` yet when wired, so check again when a message arrives
     if !is_private {
         let a = Rc::clone(app);
         ucm.connect_script_message_received(Some("shieldPassword"), move |_, res| {
+            if a.borrow().tabs.iter().any(|t| t.id == tab_id && t.is_private) {
+                return;
+            }
             let raw = res
                 .js_value()
                 .map(|v| v.to_str().to_string())
@@ -1798,7 +1803,7 @@ fn show_shields_popover(app: &Rc<RefCell<BrowserApp>>, btn: &gtk::Button) {
 
     let header_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let title_lbl = gtk::Label::new(None);
-    title_lbl.set_markup(&format!("<b>uBlock Origin Engine</b> • {}", host));
+    title_lbl.set_markup(&format!("<b>Shields</b> • {}", host));
     title_lbl.set_halign(gtk::Align::Start);
     title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let site_switch = gtk::Switch::new();
@@ -1841,24 +1846,6 @@ fn show_shields_popover(app: &Rc<RefCell<BrowserApp>>, btn: &gtk::Button) {
     let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
     vbox.pack_start(&sep, false, false, 2);
 
-    let picker_btn = gtk::Button::with_label("Block Element on Page (uBO Picker)");
-    {
-        let a = Rc::clone(app);
-        let p = pop.clone();
-        picker_btn.connect_clicked(move |_| {
-            p.popdown();
-            if let Some(wv) = active_webview(&a) {
-                wv.evaluate_javascript(
-                    element_picker_script(),
-                    None,
-                    None,
-                    gio::Cancellable::NONE,
-                    |_| {},
-                );
-            }
-        });
-    }
-    vbox.pack_start(&picker_btn, false, false, 2);
 
     // Quick toggles
     let add_toggle = |label: &str, init: bool, on_toggle: Box<dyn Fn(&mut BrowserConfig, bool)>| {
@@ -2134,8 +2121,10 @@ fn build_search_engine_section(app: &Rc<RefCell<BrowserApp>>) -> gtk::Box {
         };
 
     let (normal_engine, private_engine) = {
-        let g = app.borrow().state.read().unwrap();
-        (g.config.search_engine, g.config.private_search_engine)
+        let state = app.borrow().state.clone();
+        let g = state.read().unwrap();
+        let pair = (g.config.search_engine, g.config.private_search_engine);
+        pair
     };
 
     {
@@ -2325,9 +2314,9 @@ fn show_filter_lists_dialog(app: &Rc<RefCell<BrowserApp>>) {
     // Filter lists header + Update button
     let fl_head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let fl_title = gtk::Label::new(None);
-    fl_title.set_markup("<b>uBlock Origin Filter Lists (ABP / uBO Syntax)</b>");
+    fl_title.set_markup("<b>Filter Lists (ABP Syntax)</b>");
     fl_title.set_halign(gtk::Align::Start);
-    let status_lbl = gtk::Label::new(Some("Ready (built-in uBO baseline active)"));
+    let status_lbl = gtk::Label::new(Some("Ready (built-in baseline active)"));
     let update_btn = gtk::Button::with_label("Download / Update Full Lists");
     fl_head.pack_start(&fl_title, true, true, 0);
     fl_head.pack_end(&update_btn, false, false, 0);
@@ -2375,7 +2364,7 @@ fn show_filter_lists_dialog(app: &Rc<RefCell<BrowserApp>>) {
         let btn = update_btn.clone();
         update_btn.connect_clicked(move |_| {
             btn.set_sensitive(false);
-            st_lbl.set_text("Downloading EasyList, EasyPrivacy, uBlock Filters...");
+            st_lbl.set_text("Downloading EasyList, EasyPrivacy, Peter Lowe...");
             let lists = a.borrow().state.read().unwrap().config.filter_lists.clone();
             let state_arc = a.borrow().state.clone();
             let st_lbl_c = st_lbl.clone();
@@ -2465,14 +2454,14 @@ fn show_filter_lists_dialog(app: &Rc<RefCell<BrowserApp>>) {
     vbox.pack_start(&cr_scroll, true, true, 0);
 
     let rules_btn_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let import_btn = gtk::Button::with_label("Import uBlock .txt...");
+    let import_btn = gtk::Button::with_label("Import filter .txt...");
     let apply_rules_btn = gtk::Button::with_label("Apply Custom Rules");
     {
         let tv = cr_view.clone();
         let dlg = dialog.clone();
         import_btn.connect_clicked(move |_| {
             let fc = gtk::FileChooserDialog::with_buttons(
-                Some("Import uBlock Origin Filters (.txt)"),
+                Some("Import Filter Rules (.txt)"),
                 Some(&dlg),
                 gtk::FileChooserAction::Open,
                 &[
@@ -2528,7 +2517,7 @@ fn show_filter_lists_dialog(app: &Rc<RefCell<BrowserApp>>) {
                 let fp = compute_config_fingerprint(&cfg_clone);
                 w.engine = ShieldEngine::build_fresh(&cfg_clone, fp);
                 st_lbl.set_text(&format!(
-                    "Applied! {} active uBlock rules.",
+                    "Applied! {} active filter rules.",
                     w.engine.active_rules_count
                 ));
             }

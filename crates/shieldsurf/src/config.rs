@@ -194,7 +194,9 @@ impl BrowserConfig {
         if cfg.private_search_engine == SearchEngine::LegacyRedirectToBrave {
             cfg.private_search_engine = SearchEngine::BraveSearch;
         }
-        // Ensure any newly added default uBO lists are present
+        // uBlock Origin lists are no longer shipped: drop them from older configs
+        cfg.filter_lists.retain(|l| !l.id.starts_with("ublock_"));
+        // Ensure any newly added default lists are present
         for def in crate::default_lists::default_filter_lists() {
             if !cfg.filter_lists.iter().any(|l| l.id == def.id) {
                 cfg.filter_lists.push(def);
@@ -294,6 +296,18 @@ impl BrowserConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_ublock_lists_are_dropped_on_load() {
+        let mut old = super::BrowserConfig::default();
+        let mut list = old.filter_lists[0].clone();
+        list.id = "ublock_filters".to_string();
+        old.filter_lists.push(list);
+        let raw = serde_json::to_string(&old).unwrap();
+        let cfg = super::BrowserConfig::from_json_str(&raw).unwrap();
+        assert!(cfg.filter_lists.iter().all(|l| !l.id.starts_with("ublock_")));
+        assert!(cfg.filter_lists.iter().any(|l| l.id == "easylist"));
+    }
+
     use super::*;
 
     #[test]
