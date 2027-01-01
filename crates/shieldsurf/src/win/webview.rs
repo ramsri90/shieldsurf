@@ -185,6 +185,7 @@ impl Drop for TabCloseGuard {
 pub struct TabWebView {
     pub id: u64,
     pub is_private: bool,
+    pub is_sleeping: Cell<bool>,
     pub meta: Rc<RefCell<TabMeta>>,
     pub browser_process_id: Option<u32>,
     controller: ICoreWebView2Controller,
@@ -345,6 +346,7 @@ impl TabWebView {
         let tab = Self {
             id,
             is_private,
+            is_sleeping: Cell::new(false),
             meta,
             browser_process_id,
             controller,
@@ -668,6 +670,13 @@ impl TabWebView {
 
     pub fn close(&mut self) {
         self.close_guard.close();
+    }
+
+    /// Destroy the WebView2 controller and mark this tab as sleeping.
+    /// The URL, title and private flag are preserved in `meta` for wake.
+    pub fn sleep(&self) {
+        self.close_guard.close();
+        self.is_sleeping.set(true);
     }
 }
 

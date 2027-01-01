@@ -5,6 +5,7 @@ use std::mem::size_of;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
 use windows::core::{BOOL, PCWSTR};
@@ -42,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EN_SETFOCUS, ES_AUTOHSCROLL, ES_LEFT, GA_ROOT, GWLP_USERDATA, HMENU, IDC_ARROW, MF_SEPARATOR,
     MF_STRING, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW,
-    WM_CHAR, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_CHAR, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
     WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
     WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
@@ -80,6 +81,8 @@ const ID_MENU_ZOOM_IN: u16 = 506;
 const ID_MENU_ZOOM_OUT: u16 = 507;
 const ID_MENU_ZOOM_RESET: u16 = 508;
 const ID_MENU_DEVTOOLS: u16 = 509;
+const ID_MENU_SLEEP: u16 = 510;
+const ID_MENU_SLEEP_ALL: u16 = 511;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -548,6 +551,10 @@ pub struct AppWindow {
     pending_new_windows: Rc<RefCell<VecDeque<(String, bool)>>>,
     smoke_timer_active: Cell<bool>,
     destroyed: Cell<bool>,
+    /// Auto-sleep interval in seconds (0 = off, 60 = 1 min, 300 = 5 min, 900 = 15 min).
+    auto_sleep_secs: Cell<u64>,
+    /// Last user activity timestamp for auto-sleep.
+    last_activity: Cell<Instant>,
 }
 
 impl AppWindow {
@@ -673,6 +680,8 @@ impl AppWindow {
             pending_new_windows: Rc::new(RefCell::new(VecDeque::new())),
             smoke_timer_active: Cell::new(false),
             destroyed: Cell::new(false),
+            auto_sleep_secs: Cell::new(0),
+            last_activity: Cell::new(Instant::now()),
         });
 
         let raw_ptr = Rc::into_raw(Rc::clone(&app)) as isize;
@@ -1092,6 +1101,133 @@ impl AppWindow {
         self.invalidate_chrome();
     }
 
+    /// Sleep the active tab: destroy its WebView2 controller, keep URL/title/private flag.
+    /// Never sleeps the active tab — callers must ensure idx != active_index.
+    fn sleep_tab(&self) {
+        let active = self.active_index.get();
+        let tabs_len = self.tabs.borrow().len();
+        if tabs_len <= 1 {
+            return; // never sleep the only/active tab
+        }
+        let mut sleep_idx = None;
+        {
+            let tabs = self.tabs.borrow();
+            for (i, t) in tabs.iter().enumerate() {
+                if i != active && !t.is_sleeping.get() {
+                    sleep_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        if let Some(idx) = sleep_idx {
+            let tab = self.tabs.borrow().get(idx).cloned();
+            if let Some(tab) = tab {
+                tab.sleep();
+                // Placeholder shown via WM_PAINT / content area; sync chrome to reflect state
+                self.sync_chrome(true);
+                self.invalidate_chrome();
+            }
+        }
+    }
+
+    /// Sleep a specific tab at the given index (must not be the active tab).
+    fn sleep_tab_at(&self, idx: usize) {
+        let active = self.active_index.get();
+        if idx == active {
+            return; // never sleep the active tab
+        }
+        let tab = self.tabs.borrow().get(idx).cloned();
+        if let Some(tab) = tab {
+            if tab.is_sleeping.get() {
+                return;
+            }
+            tab.sleep();
+            self.sync_chrome(true);
+            self.invalidate_chrome();
+        }
+    }
+
+    /// Sleep all non-active tabs.
+    fn sleep_all_tabs(&self) {
+        let active = self.active_index.get();
+        let sleeping: Vec<usize> = {
+            let tabs = self.tabs.borrow();
+            tabs.iter()
+                .enumerate()
+                .filter(|(i, t)| *i != active && !t.is_sleeping.get())
+                .map(|(i, _)| i)
+                .collect()
+        };
+        // Sleep from highest index to lowest to avoid invalidating indices
+        for idx in sleeping.into_iter().rev() {
+            if let Some(tab) = self.tabs.borrow().get(idx).cloned() {
+                tab.sleep();
+            }
+        }
+        self.sync_chrome(true);
+        self.invalidate_chrome();
+    }
+
+    /// Wake a sleeping tab at the given index: recreate its WebView2 controller and restore URL.
+    fn wake_tab(&self, idx: usize) {
+        let tab_opt = {
+            let tabs = self.tabs.borrow();
+            tabs.get(idx).cloned()
+        };
+        let Some(tab) = tab_opt else {
+            return;
+        };
+        if !tab.is_sleeping.get() {
+            return;
+        }
+        let url = tab.meta.borrow().url.clone();
+        let is_private = tab.is_private;
+        let tab_id = tab.id;
+
+        // Remove the sleeping tab and create a fresh one at the same position
+        let mut removed = None;
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            if idx < tabs.len() {
+                removed = Some(tabs.remove(idx));
+            }
+        }
+        drop(removed);
+
+        let env = self.environment.borrow();
+        let env = match env.as_ref() {
+            Some(e) => e,
+            None => return,
+        };
+        let bounds = self.content_rect();
+        match TabWebView::create(
+            tab_id,
+            self.hwnd,
+            env,
+            &url,
+            is_private,
+            bounds,
+            Rc::clone(&self.pending_new_windows),
+            &self.shared_state,
+        ) {
+            Ok(new_tab) => {
+                let mut tabs = self.tabs.borrow_mut();
+                tabs.insert(idx, new_tab);
+                self.active_index.set(idx);
+                self.sync_chrome(true);
+                self.invalidate_chrome();
+            }
+            Err(err) => {
+                show_message_box(
+                    Some(self.hwnd),
+                    "Failed to Wake Tab",
+                    &err,
+                    true,
+                );
+            }
+        }
+    }
+
     fn active_is_private(&self) -> bool {
         self.is_private_window
             || self
@@ -1374,6 +1510,8 @@ impl AppWindow {
             (ID_MENU_ZOOM_OUT, "Zoom Out\tCtrl+-"),
             (ID_MENU_ZOOM_RESET, "Reset Zoom\tCtrl+0"),
             (ID_MENU_DEVTOOLS, "Developer Tools\tF12"),
+            (ID_MENU_SLEEP, "Sleep Tab\tCtrl+Shift+S"),
+            (ID_MENU_SLEEP_ALL, "Sleep All Tabs\tCtrl+Shift+A"),
         ];
         for (id, label) in items {
             let text = wide_null(label);
@@ -1443,6 +1581,12 @@ impl AppWindow {
             ID_MENU_ZOOM_OUT => self.handle_shortcut(ShortcutAction::ZoomOut),
             ID_MENU_ZOOM_RESET => self.handle_shortcut(ShortcutAction::ZoomReset),
             ID_MENU_DEVTOOLS => self.handle_shortcut(ShortcutAction::DevTools),
+            ID_MENU_SLEEP => {
+                self.sleep_tab();
+            }
+            ID_MENU_SLEEP_ALL => {
+                self.sleep_all_tabs();
+            }
             _ => {}
         }
     }
@@ -2640,10 +2784,32 @@ impl AppWindow {
                     show_message_box(Some(self.hwnd), "Failed to Open Tab", &err, true);
                 }
             }
-            TabHit::Tab(idx) => self.switch_to_tab(idx),
+            TabHit::Tab(idx) => {
+                let tab = self.tabs.borrow().get(idx).cloned();
+                if let Some(tab) = tab {
+                    if tab.is_sleeping.get() {
+                        self.wake_tab(idx);
+                    } else {
+                        self.switch_to_tab(idx);
+                    }
+                }
+            }
             TabHit::Close(idx) => self.close_tab(idx),
-            TabHit::None => {}
+            TabHit::None => {
+                // Click in content area — wake the active tab if it's sleeping
+                let active_idx = self.active_index.get();
+                if let Some(tab) = self.tabs.borrow().get(active_idx).cloned() {
+                    if tab.is_sleeping.get() {
+                        self.wake_tab(active_idx);
+                    }
+                }
+            }
         }
+    }
+
+    /// Show the settings context menu (includes Sleep / Sleep All) on right-click.
+    fn handle_context_menu(&self, x: i32, y: i32) {
+        self.open_settings_menu();
     }
 
     fn handle_middle_click(&self, x: i32, y: i32) {
@@ -2923,6 +3089,12 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             app.handle_left_click(lparam_x(lparam), lparam_y(lparam));
+            LRESULT(0)
+        }
+        WM_CONTEXTMENU => {
+            let x = lparam_x(lparam);
+            let y = lparam_y(lparam);
+            app.handle_context_menu(x, y);
             LRESULT(0)
         }
         WM_MBUTTONUP => {
