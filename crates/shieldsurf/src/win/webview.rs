@@ -21,8 +21,8 @@ use webview2_com::{
 use windows::core::{BOOL, Error as WinError, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_0, VK_ADD, VK_CONTROL, VK_F, VK_F12, VK_F5, VK_L, VK_N, VK_NUMPAD0,
-    VK_OEM_MINUS, VK_OEM_PLUS, VK_R, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W,
+    GetKeyState, VK_0, VK_ADD, VK_A, VK_CONTROL, VK_F, VK_F12, VK_F5, VK_L, VK_N, VK_NUMPAD0,
+    VK_OEM_MINUS, VK_OEM_PLUS, VK_R, VK_SHIFT, VK_S, VK_SUBTRACT, VK_T, VK_TAB, VK_W,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -54,6 +54,8 @@ pub enum ShortcutAction {
     ZoomOut = 10,
     ZoomReset = 11,
     DevTools = 12,
+    SleepTab = 13,
+    SleepAllTabs = 14,
 }
 
 impl ShortcutAction {
@@ -71,6 +73,8 @@ impl ShortcutAction {
             10 => Some(Self::ZoomOut),
             11 => Some(Self::ZoomReset),
             12 => Some(Self::DevTools),
+            13 => Some(Self::SleepTab),
+            14 => Some(Self::SleepAllTabs),
             _ => None,
         }
     }
@@ -103,6 +107,10 @@ impl ShortcutAction {
             Some(Self::ZoomReset)
         } else if vk == VK_F12.0 {
             Some(Self::DevTools)
+        } else if ctrl && shift && vk == VK_S.0 {
+            Some(Self::SleepTab)
+        } else if ctrl && shift && vk == VK_A.0 {
+            Some(Self::SleepAllTabs)
         } else {
             None
         }

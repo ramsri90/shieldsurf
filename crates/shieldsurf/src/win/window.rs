@@ -60,6 +60,7 @@ use crate::win::webview::{
 const WINDOW_CLASS_NAME: &str = "ShieldSurfMainWindow";
 const OMNIBOX_SUBCLASS_ID: usize = 1;
 const SMOKE_TIMER_ID: usize = 1001;
+const AUTO_SLEEP_TIMER_ID: usize = 1002;
 
 const ID_BTN_BACK: u16 = 101;
 const ID_BTN_FORWARD: u16 = 102;
@@ -83,6 +84,10 @@ const ID_MENU_ZOOM_RESET: u16 = 508;
 const ID_MENU_DEVTOOLS: u16 = 509;
 const ID_MENU_SLEEP: u16 = 510;
 const ID_MENU_SLEEP_ALL: u16 = 511;
+const ID_CTX_SLEEP: u16 = 600;
+const ID_CTX_SLEEP_ALL: u16 = 601;
+const ID_CTX_DUPLICATE: u16 = 602;
+const ID_CTX_CLOSE: u16 = 603;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -100,6 +105,7 @@ const COLOR_TAB_HOVER: COLORREF = rgb(0x1f, 0x2a, 0x3d);
 const COLOR_TAB_PRIVATE_ACTIVE: COLORREF = rgb(0x3a, 0x22, 0x56);
 const COLOR_TAB_PRIVATE_INACTIVE: COLORREF = rgb(0x23, 0x17, 0x35);
 const COLOR_TAB_PRIVATE_HOVER: COLORREF = rgb(0x2e, 0x1d, 0x45);
+const COLOR_TAB_SLEEPING: COLORREF = rgb(0x0d, 0x11, 0x19);
 const COLOR_ACCENT_NORMAL: COLORREF = rgb(0x52, 0xa3, 0xa3);
 const COLOR_ACCENT_PRIVATE: COLORREF = rgb(0xa8, 0x55, 0xf7);
 const COLOR_OMNIBOX_BG: COLORREF = rgb(0x0f, 0x17, 0x2a);
@@ -553,8 +559,12 @@ pub struct AppWindow {
     destroyed: Cell<bool>,
     /// Auto-sleep interval in seconds (0 = off, 60 = 1 min, 300 = 5 min, 900 = 15 min).
     auto_sleep_secs: Cell<u64>,
-    /// Last user activity timestamp for auto-sleep.
-    last_activity: Cell<Instant>,
+    /// Per-tab last-activity timestamps for auto-sleep (parallel to tabs vec).
+    tab_last_activity: RefCell<Vec<Instant>>,
+    /// Auto-sleep timer armed flag.
+    auto_sleep_timer_armed: Cell<bool>,
+    /// Tab index that was right-clicked (for tab context menu).
+    ctx_menu_tab: Cell<Option<usize>>,
 }
 
 impl AppWindow {
@@ -681,7 +691,9 @@ impl AppWindow {
             smoke_timer_active: Cell::new(false),
             destroyed: Cell::new(false),
             auto_sleep_secs: Cell::new(0),
-            last_activity: Cell::new(Instant::now()),
+            tab_last_activity: RefCell::new(Vec::new()),
+            auto_sleep_timer_armed: Cell::new(false),
+            ctx_menu_tab: Cell::new(None),
         });
 
         let raw_ptr = Rc::into_raw(Rc::clone(&app)) as isize;
@@ -858,6 +870,11 @@ impl AppWindow {
 
     pub fn set_environment(&self, env: ICoreWebView2Environment) {
         *self.environment.borrow_mut() = Some(env);
+        // Load auto-sleep setting from shared config
+        if let Ok(guard) = self.shared_state.read() {
+            self.auto_sleep_secs.set(guard.config.auto_sleep_seconds);
+        }
+        self.arm_auto_sleep_timer();
     }
 
     pub fn show(&self) {
@@ -1005,6 +1022,8 @@ impl AppWindow {
             tabs.push(new_tab);
             tabs.len() - 1
         };
+        // Initialize per-tab idle tracking
+        self.tab_last_activity.borrow_mut().push(Instant::now());
         self.active_index.set(new_idx);
 
         let active = self.tabs.borrow().get(new_idx).cloned();
@@ -1015,6 +1034,7 @@ impl AppWindow {
         }
         self.sync_chrome(true);
         self.invalidate_chrome();
+        self.arm_auto_sleep_timer();
         Ok(())
     }
 
@@ -1043,11 +1063,15 @@ impl AppWindow {
         let old_idx = self.active_index.get();
         let (old, new_tab) = {
             let tabs = self.tabs.borrow();
-            if idx >= tabs.len() || idx == old_idx {
+            if idx >= tabs.len() {
                 return;
             }
             (tabs.get(old_idx).cloned(), tabs.get(idx).cloned())
         };
+        if idx == old_idx {
+            self.note_tab_activity(idx);
+            return;
+        }
         if let Some(old) = old {
             old.set_visible(false);
         }
@@ -1058,6 +1082,7 @@ impl AppWindow {
             new_tab.set_visible(true);
             new_tab.focus();
         }
+        self.note_tab_activity(idx);
         self.sync_chrome(true);
         self.invalidate_chrome();
     }
@@ -1070,6 +1095,13 @@ impl AppWindow {
             }
             tabs.remove(idx)
         };
+        // Remove idle tracking for closed tab
+        {
+            let mut activities = self.tab_last_activity.borrow_mut();
+            if idx < activities.len() {
+                activities.remove(idx);
+            }
+        }
         removed.close();
 
         let remaining = self.tabs.borrow().len();
@@ -1099,6 +1131,72 @@ impl AppWindow {
         }
         self.sync_chrome(true);
         self.invalidate_chrome();
+    }
+
+    /// Arm the auto-sleep Win32 timer if auto-sleep is enabled (> 0 seconds).
+    fn arm_auto_sleep_timer(&self) {
+        let secs = self.auto_sleep_secs.get();
+        if secs == 0 {
+            if self.auto_sleep_timer_armed.get() {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), AUTO_SLEEP_TIMER_ID);
+                }
+                self.auto_sleep_timer_armed.set(false);
+            }
+            return;
+        }
+        if !self.auto_sleep_timer_armed.get() {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.hwnd),
+                    AUTO_SLEEP_TIMER_ID,
+                    1000, // fire every second
+                    None,
+                );
+            }
+            self.auto_sleep_timer_armed.set(true);
+        }
+    }
+
+    /// Check each non-active tab: if idle longer than auto_sleep_seconds, sleep it.
+    fn check_auto_sleep(&self) {
+        let secs = self.auto_sleep_secs.get();
+        if secs == 0 {
+            return;
+        }
+        let active = self.active_index.get();
+        let now = Instant::now();
+        let sleep_candidates: Vec<usize> = {
+            let tabs = self.tabs.borrow();
+            let activities = self.tab_last_activity.borrow();
+            tabs.iter()
+                .enumerate()
+                .filter(|(i, t)| *i != active && !t.is_sleeping.get())
+                .filter(|(i, t)| {
+                    activities.get(*i).map_or(true, |a| now.duration_since(*a).as_secs() >= secs)
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let has_candidates = !sleep_candidates.is_empty();
+        // Sleep from highest index to lowest to avoid invalidating indices
+        for idx in sleep_candidates.into_iter().rev() {
+            if let Some(tab) = self.tabs.borrow().get(idx).cloned() {
+                tab.sleep();
+            }
+        }
+        if has_candidates {
+            self.sync_chrome(true);
+            self.invalidate_chrome();
+        }
+    }
+
+    /// Record user activity for a tab (resets its idle timer).
+    fn note_tab_activity(&self, idx: usize) {
+        let mut activities = self.tab_last_activity.borrow_mut();
+        if idx < activities.len() {
+            activities[idx] = Instant::now();
+        }
     }
 
     /// Sleep the active tab: destroy its WebView2 controller, keep URL/title/private flag.
@@ -1213,6 +1311,13 @@ impl AppWindow {
             Ok(new_tab) => {
                 let mut tabs = self.tabs.borrow_mut();
                 tabs.insert(idx, new_tab);
+                // Update idle tracking for the woken tab
+                {
+                    let mut activities = self.tab_last_activity.borrow_mut();
+                    if idx < activities.len() {
+                        activities[idx] = Instant::now();
+                    }
+                }
                 self.active_index.set(idx);
                 self.sync_chrome(true);
                 self.invalidate_chrome();
@@ -1444,6 +1549,12 @@ impl AppWindow {
                         show_message_box(Some(self.hwnd), "Developer Tools", &err, true);
                     }
                 }
+            }
+            ShortcutAction::SleepTab => {
+                self.sleep_tab();
+            }
+            ShortcutAction::SleepAllTabs => {
+                self.sleep_all_tabs();
             }
         }
     }
@@ -2504,30 +2615,42 @@ impl AppWindow {
             FillRect(mem_dc, &divider, border_brush);
 
             // Draw tab pills.
-            let tabs_snapshot: Vec<(String, bool, bool, bool)> = self
+            let tabs_snapshot: Vec<(String, bool, bool, bool, bool)> = self
                 .tabs
                 .borrow()
                 .iter()
                 .enumerate()
-                .map(|(i, t)| (t.title(), t.is_private, t.is_loading(), i == self.active_index.get()))
+                .map(|(i, t)| {
+                    (
+                        t.title(),
+                        t.is_private,
+                        t.is_loading(),
+                        i == self.active_index.get(),
+                        t.is_sleeping.get(),
+                    )
+                })
                 .collect();
             let layout = compute_tab_layout(width, dpi, tabs_snapshot.len());
             let hover = self.hover_hit.get();
             let old_font = SelectObject(mem_dc, HGDIOBJ::from(gdi.tab_font));
             SetBkMode(mem_dc, TRANSPARENT);
 
-            for (idx, (title, is_private, is_loading, is_active)) in
+            for (idx, (title, is_private, is_loading, is_active, is_sleeping)) in
                 tabs_snapshot.into_iter().enumerate()
             {
                 let tr = &layout.tabs[idx];
                 let is_hovered = matches!(hover, TabHit::Tab(h) | TabHit::Close(h) if h == idx);
-                let fill_color = match (is_private, is_active, is_hovered) {
-                    (true, true, _) => COLOR_TAB_PRIVATE_ACTIVE,
-                    (true, false, true) => COLOR_TAB_PRIVATE_HOVER,
-                    (true, false, false) => COLOR_TAB_PRIVATE_INACTIVE,
-                    (false, true, _) => COLOR_TAB_ACTIVE,
-                    (false, false, true) => COLOR_TAB_HOVER,
-                    (false, false, false) => COLOR_TAB_INACTIVE,
+                let fill_color = if is_sleeping {
+                    COLOR_TAB_SLEEPING
+                } else {
+                    match (is_private, is_active, is_hovered) {
+                        (true, true, _) => COLOR_TAB_PRIVATE_ACTIVE,
+                        (true, false, true) => COLOR_TAB_PRIVATE_HOVER,
+                        (true, false, false) => COLOR_TAB_PRIVATE_INACTIVE,
+                        (false, true, _) => COLOR_TAB_ACTIVE,
+                        (false, false, true) => COLOR_TAB_HOVER,
+                        (false, false, false) => COLOR_TAB_INACTIVE,
+                    }
                 };
 
                 let pill_brush = CreateSolidBrush(fill_color);
@@ -2535,7 +2658,7 @@ impl AppWindow {
                 let _ = DeleteObject(HGDIOBJ::from(pill_brush));
 
                 // Top accent bar on active tab (purple for private, teal for normal).
-                if is_active {
+                if is_active && !is_sleeping {
                     let accent = if is_private {
                         COLOR_ACCENT_PRIVATE
                     } else {
@@ -2553,8 +2676,9 @@ impl AppWindow {
                 }
 
                 // Subtle left status dot (purple for private tabs, teal while loading).
+                // Sleeping tabs skip the status dot.
                 let mut text_left = tr.pill.left + scale_dpi(10, dpi);
-                if is_private || is_loading {
+                if !is_sleeping && (is_private || is_loading) {
                     let dot_sz = scale_dpi(6, dpi).max(5);
                     let dot_y = tr.pill.top + (tr.pill.bottom - tr.pill.top - dot_sz) / 2;
                     let dot_rect = RECT {
@@ -2580,8 +2704,21 @@ impl AppWindow {
                     right: (tr.close.left - scale_dpi(4, dpi)).max(text_left),
                     bottom: tr.pill.bottom,
                 };
-                SetTextColor(mem_dc, if is_active { COLOR_TEXT } else { COLOR_TEXT_MUTED });
-                let mut title_u16: Vec<u16> = title.encode_utf16().collect();
+                SetTextColor(
+                    mem_dc,
+                    if is_sleeping {
+                        COLOR_TEXT_DISABLED
+                    } else if is_active {
+                        COLOR_TEXT
+                    } else {
+                        COLOR_TEXT_MUTED
+                    },
+                );
+                let mut display_title = title.clone();
+                if is_sleeping {
+                    display_title = format!("{title} (sleeping)");
+                }
+                let mut title_u16: Vec<u16> = display_title.encode_utf16().collect();
                 if !title_u16.is_empty() {
                     DrawTextW(
                         mem_dc,
@@ -2789,6 +2926,7 @@ impl AppWindow {
                 if let Some(tab) = tab {
                     if tab.is_sleeping.get() {
                         self.wake_tab(idx);
+                        self.note_tab_activity(idx);
                     } else {
                         self.switch_to_tab(idx);
                     }
@@ -2801,15 +2939,132 @@ impl AppWindow {
                 if let Some(tab) = self.tabs.borrow().get(active_idx).cloned() {
                     if tab.is_sleeping.get() {
                         self.wake_tab(active_idx);
+                        self.note_tab_activity(active_idx);
                     }
                 }
             }
         }
     }
 
-    /// Show the settings context menu (includes Sleep / Sleep All) on right-click.
+    /// Show a tab-specific context menu when right-clicking a tab:
+    /// Sleep, Sleep All, Duplicate, Close. Right-click elsewhere → no menu.
     fn handle_context_menu(&self, x: i32, y: i32) {
-        self.open_settings_menu();
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let layout = compute_tab_layout(rc.right, self.dpi.get(), self.tabs.borrow().len());
+        let hit = hit_test_tab_strip(&layout, x, y);
+
+        // Only show a tab context menu when right-clicking directly on a tab pill.
+        let tab_idx = match hit {
+            TabHit::Tab(idx) => Some(idx),
+            _ => None,
+        };
+        self.ctx_menu_tab.set(tab_idx);
+
+        if tab_idx.is_none() {
+            return; // right-click elsewhere: no menu
+        }
+
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+
+        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+
+        let tab = self.tabs.borrow().get(tab_idx.unwrap()).cloned();
+        if let Some(tab) = tab {
+            let label = if tab.is_sleeping.get() { "Wake Tab" } else { "Sleep Tab" };
+            let text = wide_null(label);
+            unsafe {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    ID_CTX_SLEEP as usize,
+                    PCWSTR::from_raw(text.as_ptr()),
+                );
+            }
+            let text = wide_null("Sleep All Tabs");
+            unsafe {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    ID_CTX_SLEEP_ALL as usize,
+                    PCWSTR::from_raw(text.as_ptr()),
+                );
+            }
+            let text = wide_null("Duplicate Tab");
+            unsafe {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    ID_CTX_DUPLICATE as usize,
+                    PCWSTR::from_raw(text.as_ptr()),
+                );
+            }
+            let _ = unsafe {
+                AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())
+            };
+            let text = wide_null("Close Tab");
+            unsafe {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    ID_CTX_CLOSE as usize,
+                    PCWSTR::from_raw(text.as_ptr()),
+                );
+            }
+        }
+
+        let cmd = unsafe {
+            TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                None,
+                self.hwnd,
+                None,
+            )
+            .0
+        };
+        unsafe {
+            let _ = DestroyMenu(menu);
+        }
+
+        match cmd as u16 {
+            ID_CTX_SLEEP => {
+                if let Some(idx) = tab_idx {
+                    let tab = self.tabs.borrow().get(idx).cloned();
+                    if let Some(tab) = tab {
+                        if tab.is_sleeping.get() {
+                            self.wake_tab(idx);
+                        } else {
+                            self.sleep_tab_at(idx);
+                        }
+                    }
+                }
+            }
+            ID_CTX_SLEEP_ALL => {
+                self.sleep_all_tabs();
+            }
+            ID_CTX_DUPLICATE => {
+                if let Some(idx) = tab_idx {
+                    self.duplicate_tab(idx).ok();
+                }
+            }
+            ID_CTX_CLOSE => {
+                if let Some(idx) = tab_idx {
+                    self.close_tab(idx);
+                }
+            }
+            _ => {}
+        }
+        self.ctx_menu_tab.set(None);
     }
 
     fn handle_middle_click(&self, x: i32, y: i32) {
@@ -3132,6 +3387,10 @@ unsafe extern "system" fn main_wnd_proc(
         WM_TIMER => {
             if wparam.0 == SMOKE_TIMER_ID {
                 app.emit_smoke_result_and_exit();
+                return LRESULT(0);
+            }
+            if wparam.0 == AUTO_SLEEP_TIMER_ID {
+                app.check_auto_sleep();
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
